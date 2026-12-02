@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c1018">
+  <meta name="description" content="Hicaz Hyperloop atölye giriş-çıkış ve çalışma süresi takibi">
+  <title>Hicaz Hyperloop · Atölye Takip</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;600;700&family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <div class="hyperloop-backdrop" aria-hidden="true">
+    <svg viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
+      <g fill="none" stroke="#22C55E" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M-60 292C300 230 675 263 950 322s370 79 570 65" stroke-width="3" opacity=".92"/>
+        <path d="M-60 392C300 330 675 363 950 422s370 79 570 65" stroke-width="3" opacity=".92"/>
+        <path d="M-60 305C300 243 675 276 950 335s370 79 570 65M-60 379C300 317 675 350 950 409s370 79 570 65" stroke-width="1" opacity=".55"/>
+        <path d="M-60 412C300 350 675 383 950 442s370 79 570 65" stroke-width="4" opacity=".95"/>
+        <path d="M-35 420C320 360 680 392 945 450s365 78 560 65" stroke-width="1.5" stroke-dasharray="5 13" opacity=".78"/>
+        <path d="M80 280v113m145-136v113m145-104v113m145-100v113m145-96v113m145-75v113m145-58v113m145-40v113m145-23v113" stroke-width="1.5" opacity=".58"/>
+        <path d="M0 558C345 505 706 528 1000 583s330 67 520 56" stroke-width="2" opacity=".72"/>
+        <path d="M0 579C345 526 706 549 1000 604s330 67 520 56" stroke-width="2" opacity=".72"/>
+        <path d="M80 547v35m160-58v35m160-43v35m160-33v35m160-14v35m160-4v35m160 14v35m160 17v35" stroke-width="1.5" opacity=".58"/>
+      </g>
+      <g transform="translate(785 356) rotate(7)" stroke="#39FF14" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M-180 0c22-34 62-51 123-51h172c44 0 76 17 96 51-20 34-52 51-96 51h-172c-61 0-101-17-123-51Z" fill="#0c1410" fill-opacity=".9" stroke-width="3.5"/>
+        <path d="M-120-40c36-9 78-11 123-11h62c-3 16-3 32 0 48h-62c-45 0-87-2-123-11-8-2-15-7-21-13 6-6 13-11 21-13Z" fill="#22C55E" fill-opacity=".1" stroke-width="2"/>
+        <path d="M-117 0h305M-20-49v98m45-98v98" fill="none" stroke-width="1.8" opacity=".72"/>
+        <path d="M177-16c14 4 24 9 34 16-10 7-20 12-34 16" fill="none" stroke-width="2.5"/>
+        <circle cx="190" cy="0" r="3.5" fill="#39FF14" stroke="none"/>
+      </g>
+    </svg>
+  </div>
+  <div class="app-shell">
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="Hicaz Hyperloop ana sayfa">
+        <svg class="brand-logo" viewBox="0 0 96 96" role="img" aria-label="Hicaz Hyperloop"><circle cx="48" cy="48" r="45" fill="#0d1510" stroke="#22C55E" stroke-width="1.5"/><text x="48" y="47" text-anchor="middle" fill="#39FF14" font-family="Caveat, cursive" font-size="32" font-style="italic" font-weight="700">Hicaz</text><text x="12" y="62" fill="#f5f7f5" font-family="Arial, sans-serif" font-size="5.7" letter-spacing="1.5">HYPERL</text><text x="82" y="62" fill="#f5f7f5" font-family="Arial, sans-serif" font-size="5.7" letter-spacing="1.2">P</text><path d="M68 59c-3-5-8-5-8 0s5 5 8 0 8-5 8 0-5 5-8 0Z" fill="none" stroke="#f5f7f5" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span class="brand-title"><strong>ATÖLYE TAKİP</strong><small>GİRİŞ · ÇIKIŞ · SÜRE</small></span>
+      </a>
+      <div class="top-actions">
+        <span class="cloud-status" id="syncStatus"><i></i><span>Bağlantı hazırlanıyor</span></span>
+        <button class="icon-button theme-button" id="themeToggle" type="button" aria-label="Temayı değiştir" title="Temayı değiştir"><span id="themeIcon">☾</span></button>
+        <button class="profile-button" id="profileButton" type="button" aria-label="Hesap menüsü"><span class="avatar" id="avatarInitials">HH</span><span class="profile-label" id="headerName">Misafir</span><span class="chevron">⌄</span></button>
+        <button class="account-signout" id="accountSignOut" type="button" hidden>Hesaptan Çıkış</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="welcome-row">
+        <div><p class="eyebrow" id="todayLabel">HİCAZ HYPERLOOP · ATÖLYE</p><h1 id="greeting">Merhaba<span>.</span></h1><p class="welcome-sub" id="welcomeSub">Atölye çalışmalarını takip etmeye hazır mısın?</p></div>
+        <div class="date-chip"><span class="date-dot"></span><span id="todayDate">—</span></div>
+      </section>
+
+      <section class="main-grid" aria-label="Atölye durumu">
+        <article class="check-card" id="checkCard">
+          <div class="card-topline"><span class="live-pill"><span></span> CANLI DURUM</span><span class="department-pill" id="departmentPill">BİRİMİN</span></div>
+          <div class="check-content">
+            <div class="status-icon" id="statusIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7c0 5.25 7 11 7 11s7-5.75 7-11a7 7 0 0 0-7-7Zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5Z"/></svg></div>
+            <p class="status-kicker" id="statusKicker">ATÖLYE DURUMUN</p>
+            <h2 id="statusTitle">Henüz giriş yapmadın</h2>
+            <p class="status-detail" id="statusDetail">Hazır olduğunda giriş yaparak süreni başlat.</p>
+            <div class="timer" id="timer" aria-live="polite">00<span>:</span>00<span>:</span>00</div>
+            <div class="timer-caption" id="timerCaption">SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE</div>
+            <button class="check-button" id="checkButton" type="button"><span id="buttonIcon">↗</span><span id="buttonText">Atölyeye Giriş Yap</span></button>
+            <p class="privacy-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 1 1 8 0v2h1v7H3V7h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z"/></svg> Giriş ve çıkış saatlerin takım panosuna yansır</p>
+          </div>
+          <div class="card-footer"><span id="lastAction">Bugünkü çalışmanı takip et</span><span class="secure-label"><i></i> ZAMAN TAKİBİ AKTİF</span></div>
+        </article>
+
+        <aside class="side-column">
+          <article class="summary-card"><div class="summary-heading"><span class="summary-icon purple">◷</span><span class="summary-label">TOPLAM ÇALIŞMA SÜREN</span></div><div class="summary-value" id="totalTime">0 <small>s 0 dk</small></div><div class="summary-foot"><span class="foot-dot"></span> Tüm atölye çalışmaların</div><div class="summary-rule"></div><div class="summary-bottom"><span>Bugünkü oturum</span><strong id="todayTime">0 dk</strong></div></article>
+          <article class="tip-card"><div class="tip-star" aria-hidden="true">✳</div><div class="tip-copy"><strong>Birlikte daha hızlıyız.</strong><p>Attığın her adım takımı hedefe yaklaştırır.</p></div></article>
+          <article class="location-card" id="locationCard"><span class="location-icon">⌖</span><div class="location-copy"><strong>Atölye konumu</strong><p id="locationText">Önce atölye GPS konumunu ayarla</p></div><span class="location-state" id="locationState">KONUM GEREKLİ</span><button class="set-location-button" id="setLocationButton" type="button">Şu Anki Konumumu Atölye Olarak Ayarla</button></article>
+        </aside>
+      </section>
+
+      <section class="data-section">
+        <div class="section-heading"><div><p class="eyebrow">TAKIM PANOSU</p><h2>Atölye <span>özeti</span></h2></div><div class="updated-label"><span></span> Canlı güncellenir</div></div>
+        <div class="department-summary" id="departmentSummary" aria-label="Birimlere göre toplam çalışma süreleri"></div>
+        <div class="department-filter-wrap"><span class="filter-label">BİRİM FİLTRESİ</span><div class="department-filters" id="departmentFilters" role="group" aria-label="Pano birim filtresi"><button type="button" class="department-filter active" aria-pressed="true" data-department="Tümü">Tümü</button><button type="button" class="department-filter" aria-pressed="false" data-department="Yazılım">Yazılım</button><button type="button" class="department-filter" aria-pressed="false" data-department="Elektronik">Elektronik</button><button type="button" class="department-filter" aria-pressed="false" data-department="Mekanik">Mekanik</button></div></div>
+        <div class="tabs" role="tablist" aria-label="Atölye panosu"><button class="tab active" role="tab" aria-selected="true" aria-controls="activePanel" id="activeTab" data-tab="activePanel"><span class="tab-live"></span> Şu An Atölyede Olanlar <b id="activeCount">0</b></button><button class="tab" role="tab" aria-selected="false" aria-controls="rankingPanel" id="rankingTab" data-tab="rankingPanel">Toplam Çalışma Süresi Sıralaması</button></div>
+        <div class="panel active-panel" id="activePanel" role="tabpanel" aria-labelledby="activeTab"><div class="panel-head"><div><strong>Atölyedeki takım arkadaşların</strong><p>Şu an aktif oturumu olan üyeler</p></div><span class="member-count" id="activeCountLabel">0 KİŞİ</span></div><div class="member-list" id="activeList"><div class="empty-state"><span class="empty-icon">⌁</span><strong>Şimdilik atölyede kimse yok</strong><p>İlk giriş yapan sen olabilirsin.</p></div></div></div>
+        <div class="panel ranking-panel" id="rankingPanel" role="tabpanel" aria-labelledby="rankingTab" hidden>
+          <div class="ranking-switch" role="tablist" aria-label="Sıralama türü">
+            <button type="button" class="ranking-switch-button active" id="departmentRankTab" role="tab" aria-selected="true" aria-controls="departmentRankView" data-ranking-view="departments"><span>01</span> Birimler Arası Sıralama</button>
+            <button type="button" class="ranking-switch-button" id="peopleRankTab" role="tab" aria-selected="false" aria-controls="peopleRankView" data-ranking-view="people"><span>02</span> Kişiler Arası Sıralama</button>
+          </div>
+          <div class="rank-view" id="departmentRankView" role="tabpanel" aria-labelledby="departmentRankTab"><div class="panel-head"><div><strong>Birimlerin toplam çalışma süresi</strong><p>Üyelerin süreleri canlı olarak birim toplamına eklenir</p></div><span class="member-count">3 BİRİM</span></div><div class="department-ranking-list" id="departmentRankingList"></div></div>
+          <div class="rank-view" id="peopleRankView" role="tabpanel" aria-labelledby="peopleRankTab" hidden><div class="panel-head"><div><strong>Kişiler Arası Sıralama</strong><p id="rankingDescription">Toplam atölye süresine göre</p></div><span class="member-count">SAAT · DAKİKA · SANİYE</span></div><div class="ranking-list" id="rankingList"></div></div>
+        </div>
+        <div class="data-note"><span>ⓘ</span> Toplam süre, tamamlanan oturumların toplamıdır. Aktif oturum süresi canlı olarak gösterilir.</div>
+      </section>
+    </main>
+
+    <footer><span>© 2026 Hicaz Hyperloop</span><span>Birlikte, daha ileriye. <b>✳</b></span></footer>
+  </div>
+
+  <div class="modal-backdrop" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authTitle" hidden><div class="auth-modal"><button class="modal-close" id="modalClose" type="button" aria-label="Pencereyi kapat" hidden>×</button><div class="modal-logo">H</div><p class="eyebrow">HİCAZ HYPERLOOP</p><h2 id="authTitle">Takıma hoş geldin<span>.</span></h2><p class="modal-description" id="authDescription">Atölye takibini başlatmak için bilgilerini gir.</p><div class="auth-tabs" id="authTabs"><button type="button" class="auth-tab active" data-mode="register">Yeni kayıt</button><button type="button" class="auth-tab" data-mode="login">Giriş yap</button></div><form id="authForm"><label class="field-label" id="nameLabel" for="fullName">Ad Soyad</label><input class="field" id="fullName" name="fullName" autocomplete="name" placeholder="Örn. Deniz Yılmaz" maxlength="60"><label class="field-label" id="departmentLabel" for="department">Birim</label><select class="field" id="department" name="department"><option value="">Birimini seç</option><option>Yazılım</option><option>Elektronik</option><option>Mekanik</option></select><label class="field-label" for="pin">4 haneli PIN</label><input class="field pin-field" id="pin" name="pin" inputmode="numeric" autocomplete="current-password" placeholder="••••" maxlength="4" pattern="[0-9]{4}" required><p class="field-hint" id="pinHint">PIN'ini yalnızca kendi cihazında hatırla.</p><p class="form-error" id="formError" role="alert"></p><button class="submit-button" id="authSubmit" type="submit">Hesap oluştur <span>→</span></button></form><p class="auth-footnote"><span>◈</span> Bilgilerin takım panosunda saklanır.</p></div></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
