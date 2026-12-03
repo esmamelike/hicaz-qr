@@ -641,7 +641,15 @@ async function deleteManagedUser(userId) {
     state.knownRemoteUserIds?.delete(userId);
     if (typeof writeLocal === "function") writeLocal();
 
-    await refreshManagerUsers(true);
+    const refreshedUsers = await getDocsFromServer(usersRef);
+    state.managerUsers = refreshedUsers.docs.map((item) => ({ id: item.id, ...item.data() }));
+    if (state.knownRemoteUserIds instanceof Set) {
+      state.knownRemoteUserIds.clear();
+      for (const remoteUser of state.managerUsers) state.knownRemoteUserIds.add(remoteUser.id);
+    }
+    if (typeof refreshManagerUsers === "function") await refreshManagerUsers(true);
+    if (typeof writeLocal === "function") writeLocal();
+    render();
     notify(`${user.name} ve kendisine ait oturum kayıtları silindi.`, "success");
   } catch (error) {
     console.error("Yönetici kullanıcı silme işlemi başarısız:", error);
