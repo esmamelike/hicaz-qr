@@ -567,18 +567,28 @@ async function deleteManagedUser(userId) {
   if (user.id === state.currentUserId || canManageWorkshopLocation(user)) { toast("Kurucu hesabı silinemez.", true); return; }
   if (!state.firebaseReady || !state.usersSnapshotReady || !state.sessionsSnapshotReady) { toast("Kayıtları Firestore’dan yüklemeyi bekle, sonra yeniden dene.", true); return; }
   if (!window.confirm(`${user.name} adlı üyenin profilini ve tüm oturum kayıtlarını kalıcı olarak silmek istiyor musun?`)) return;
-  const relatedSessions = state.sessions.filter((session) => canonicalUserId(session.userId) === user.id);
+  // Delete only documents whose stored owner is exactly the selected profile.
+  const relatedSessions = state.sessions.filter((session) => session.userId === user.id);
   try {
     await state.writeQueue;
+    state.pendingUserDeletes.add(user.id); state.deletedUserIds.add(user.id); state.pendingUserWrites.delete(user.id);
+    relatedSessions.forEach((session) => { state.pendingSessionDeletes.add(session.id); state.deletedSessionIds.add(session.id); });
+    saveLocal();
     const { deleteDoc, doc } = state.firestore;
     await Promise.all([
       ...relatedSessions.map((session) => deleteDoc(doc(dbCollection("sessions"), session.id))),
       deleteDoc(doc(dbCollection("users"), user.id))
     ]);
+    const { collection, getDocsFromServer } = state.firestore;
+    const refreshedUsers = await getDocsFromServer(collection(state.db, "teams", TEAM_ID, "users"));
+    if (refreshedUsers.docs.some((profile) => profile.id === user.id)) throw new Error("Silinen profil Firestore listesinden henüz düşmedi.");
     relatedSessions.forEach((session) => { state.pendingSessionDeletes.delete(session.id); state.deletedSessionIds.add(session.id); });
     state.pendingUserDeletes.delete(user.id); state.pendingUserWrites.delete(user.id); state.deletedUserIds.add(user.id); state.knownRemoteUserIds.delete(user.id);
-    state.sessions = state.sessions.filter((session) => canonicalUserId(session.userId) !== user.id);
-    state.users = state.users.filter((item) => item.id !== user.id);
+    state.sessions = state.sessions.filter((session) => session.userId !== user.id);
+    state.users = refreshedUsers.docs
+      .map((profile) => ({ id: profile.id, ...profile.data() }))
+      .filter((profile) => !state.deletedUserIds.has(profile.id) && !state.pendingUserDeletes.has(profile.id));
+    state.knownRemoteUserIds = new Set(state.users.map((profile) => profile.id));
     if (state.deviceOwnerId === user.id) state.deviceOwnerId = null;
     saveLocal(); render(); toast(`${user.name} ve ${relatedSessions.length} oturum kaydı silindi.`);
   } catch (error) {
