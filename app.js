@@ -26,11 +26,12 @@ const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
 const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
 const RETIRED_USER_IDS = ["57275721-4ce6-4b23-b78a-57741027f086", "a5cff2a2-f789-42a1-bf22-afca68f4d242"];
 const PRESERVED_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9", "308bcf06-9084-4c9b-97e9-814941520829"];
+const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9"];
 
 const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
-const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && ["esma", "esma melike dolmus"].includes(normalizedProfileName(user)));
+const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -339,12 +340,14 @@ async function createUserIfAbsent(user) {
   if (!state.firebaseReady) { state.pendingUserWrites.add(user.id); saveLocal(); return { created: true, user }; }
   const { doc, runTransaction } = state.firestore;
   const reference = doc(dbCollection("users"), user.id);
-  return runTransaction(state.db, async (transaction) => {
+  const result = await runTransaction(state.db, async (transaction) => {
     const snapshot = await transaction.get(reference);
     if (snapshot.exists()) return { created: false, user: { id: snapshot.id, ...snapshot.data() } };
     transaction.set(reference, profileData(user));
     return { created: true, user };
   });
+  if (result.created) state.knownRemoteUserIds.add(user.id);
+  return result;
 }
 function useExistingUser(user) {
   const index = state.users.findIndex((item) => item.id === user.id);
@@ -528,6 +531,82 @@ function renderDepartmentSummary(now) {
     return `<button type="button" class="department-total${selected ? " selected" : ""}" data-department="${esc(row.department)}" aria-pressed="${selected}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; filtrele"><span class="department-total-rank"><span aria-hidden="true">${medals[index] || ""}</span><b>${index + 1}.</b></span><span class="department-total-name">${esc(row.department)}</span><strong>${prettyDuration(row.total)}</strong><small>${row.members} takım üyesi · filtrele</small></button>`;
   }).join("");
 }
+function renderManagerPanel(now = Date.now()) {
+  const panel = $("managerPanel");
+  if (!panel) return;
+  const authorized = canManageWorkshopLocation();
+  panel.hidden = !authorized;
+  if (!authorized) return;
+  const list = $("managerUserList");
+  if (!state.firebaseReady) {
+    list.innerHTML = '<div class="manager-empty">Yönetim işlemleri için Firestore bağlantısı bekleniyor.</div>';
+    return;
+  }
+  if (!state.usersSnapshotReady || !state.sessionsSnapshotReady) {
+    list.innerHTML = '<div class="manager-empty">Kullanıcı ve oturum kayıtları Firestore’dan yükleniyor…</div>';
+    return;
+  }
+  const members = uniqueUsers().filter((user) => state.knownRemoteUserIds.has(user.id) || state.pendingUserWrites.has(user.id)).sort((a, b) => a.name.localeCompare(b.name, "tr-TR"));
+  if (!members.length) { list.innerHTML = '<div class="manager-empty">Kayıtlı üye bulunamadı.</div>'; return; }
+  list.innerHTML = members.map((user) => {
+    const isFounder = user.id === state.currentUserId || canManageWorkshopLocation(user);
+    const active = activeSessionFor(user.id);
+    const closeButton = active
+      ? `<button class="manager-action manager-close-action" type="button" data-manager-action="close" data-user-id="${esc(user.id)}">Oturumu Sonlandır</button>`
+      : '<span class="manager-inactive-label">Açık oturum yok</span>';
+    const deleteButton = isFounder
+      ? '<button class="manager-action manager-delete-action" type="button" disabled title="Kurucu hesabı silinemez">Kurucu hesabı korunuyor</button>'
+      : `<button class="manager-action manager-delete-action" type="button" data-manager-action="delete" data-user-id="${esc(user.id)}">Kaydı Sil</button>`;
+    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(user.name))}</span><div><strong>${esc(user.name)}</strong><span>${esc(user.department)} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${deleteButton}</div></article>`;
+  }).join("");
+}
+async function deleteManagedUser(userId) {
+  if (!canManageWorkshopLocation()) { toast("Bu işlem yalnızca kurucu tarafından yapılabilir.", true); return; }
+  const user = state.users.find((item) => item.id === userId);
+  if (!user) { toast("Üye kaydı bulunamadı; liste yenilendi.", true); render(); return; }
+  if (user.id === state.currentUserId || canManageWorkshopLocation(user)) { toast("Kurucu hesabı silinemez.", true); return; }
+  if (!state.firebaseReady || !state.usersSnapshotReady || !state.sessionsSnapshotReady) { toast("Kayıtları Firestore’dan yüklemeyi bekle, sonra yeniden dene.", true); return; }
+  if (!window.confirm(`${user.name} adlı üyenin profilini ve tüm oturum kayıtlarını kalıcı olarak silmek istiyor musun?`)) return;
+  const relatedSessions = state.sessions.filter((session) => canonicalUserId(session.userId) === user.id);
+  try {
+    await state.writeQueue;
+    const { deleteDoc, doc } = state.firestore;
+    await Promise.all([
+      ...relatedSessions.map((session) => deleteDoc(doc(dbCollection("sessions"), session.id))),
+      deleteDoc(doc(dbCollection("users"), user.id))
+    ]);
+    relatedSessions.forEach((session) => { state.pendingSessionDeletes.delete(session.id); state.deletedSessionIds.add(session.id); });
+    state.pendingUserDeletes.delete(user.id); state.pendingUserWrites.delete(user.id); state.deletedUserIds.add(user.id); state.knownRemoteUserIds.delete(user.id);
+    state.sessions = state.sessions.filter((session) => canonicalUserId(session.userId) !== user.id);
+    state.users = state.users.filter((item) => item.id !== user.id);
+    if (state.deviceOwnerId === user.id) state.deviceOwnerId = null;
+    saveLocal(); render(); toast(`${user.name} ve ${relatedSessions.length} oturum kaydı silindi.`);
+  } catch (error) {
+    console.error("Üye kaydı silinemedi.", error); setSync("error", "Silme başarısız");
+    toast("Kayıt silinemedi. Bağlantıyı kontrol edip yeniden dene.", true);
+  }
+}
+async function terminateManagedSessions(userId) {
+  if (!canManageWorkshopLocation()) { toast("Bu işlem yalnızca kurucu tarafından yapılabilir.", true); return; }
+  if (!state.firebaseReady || !state.usersSnapshotReady || !state.sessionsSnapshotReady) { toast("Kayıtları Firestore’dan yüklemeyi bekle, sonra yeniden dene.", true); return; }
+  const user = state.users.find((item) => item.id === userId);
+  if (!user) { toast("Üye kaydı bulunamadı; liste yenilendi.", true); render(); return; }
+  const activeSessions = activeSessionsFor(user.id);
+  if (!activeSessions.length) { toast("Bu üyenin açık oturumu yok."); render(); return; }
+  const endedAt = new Date(); const endMs = endedAt.getTime(); const todayKey = localDateKey(endedAt);
+  activeSessions.forEach((session) => {
+    const elapsed = Math.max(0, endMs - sessionStartMs(session));
+    if (isMemberSummary(session)) {
+      session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
+      session.dailyTotals = { ...(session.dailyTotals || {}), [todayKey]: Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + elapsed };
+    }
+    session.endedAt = endedAt;
+  });
+  saveLocal(); render();
+  const results = await Promise.all(activeSessions.map((session) => saveSession(session)));
+  if (results.some((result) => result === false)) { toast("Oturum cihazda kapatıldı; Firestore eşitlemesi yeniden denenecek.", true); return; }
+  render(); toast(`${user.name} adlı üyenin oturumu sonlandırıldı.`);
+}
 function setDepartmentFilter(department) {
   state.departmentFilter = department;
   document.querySelectorAll(".department-filter").forEach((button) => {
@@ -557,7 +636,7 @@ function render() {
   $("setLocationButton").disabled = !canManageWorkshopLocation(user);
   $("setLocationButton").textContent = state.location ? "Atölye Konumunu Güncelle" : "Şu Anki Konumumu Atölye Olarak Ayarla";
   $("accountSignOut").hidden = !user;
-  renderDepartmentSummary(now); renderActive(); renderDepartmentRanking(now); renderRanking(now);
+  renderDepartmentSummary(now); renderActive(); renderDepartmentRanking(now); renderRanking(now); renderManagerPanel(now);
 }
 function setTheme(theme) { document.body.classList.toggle("light", theme === "light"); $("themeIcon").textContent = theme === "light" ? "☼" : "☾"; localStorage.setItem("hicazTheme", theme); }
 function setTab(panelId) {
@@ -580,7 +659,15 @@ function boot() {
   document.querySelectorAll(".department-filter").forEach((button) => button.addEventListener("click", () => setDepartmentFilter(button.dataset.department)));
   $("departmentSummary").addEventListener("click", (event) => { const card = event.target.closest(".department-total"); if (card) setDepartmentFilter(card.dataset.department); });
   $("profileButton").addEventListener("click", () => openAuth(state.users.length ? "login" : "register", true));
-  $("accountSignOut").addEventListener("click", signOut);
+  $("accountSignOut").addEventListener("click", () => { $("managerPanel").hidden = true; signOut(); });
+  $("managerUserList").addEventListener("click", (event) => {
+    const button = event.target.closest("[data-manager-action]");
+    if (!button || button.disabled) return;
+    const { managerAction, userId } = button.dataset;
+    button.disabled = true;
+    const action = managerAction === "delete" ? deleteManagedUser(userId) : managerAction === "close" ? terminateManagedSessions(userId) : Promise.resolve();
+    action.finally(() => { if (button.isConnected) button.disabled = false; });
+  });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
   $("pinRecoveryButton").addEventListener("click", () => { $("pinRecoveryBox").hidden = false; $("resetName").focus(); }); $("resetPinSubmit").addEventListener("click", resetPin);
   $("fullName").addEventListener("input", (event) => { if (state.authMode === "login") event.currentTarget.value = event.currentTarget.value.slice(0, 60); });
