@@ -658,13 +658,43 @@ async function deleteManagedUser(userId) {
   }
 }
 
+const normalizeCleanupName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
+const protectedCleanupNames = new Set(["esma melike dolmus", "omer alp odabas"]);
+function isNurayProfile(user) {
+  const names = [user?.name, user?.adSoyad].map(normalizeCleanupName);
+  return !names.some((name) => protectedCleanupNames.has(name)) && names.includes("nuray");
+}
+
+function removeNurayFromLocalState() {
+  const arrays = [state.users, state.managerUsers].filter(Array.isArray);
+  const targetIds = new Set(arrays.flat().filter(isNurayProfile).map((user) => user.id).filter(Boolean));
+  let changed = false;
+  for (const users of arrays) {
+    const filtered = users.filter((user) => !isNurayProfile(user));
+    if (filtered.length !== users.length) {
+      users.splice(0, users.length, ...filtered);
+      changed = true;
+    }
+  }
+  if (Array.isArray(state.sessions)) {
+    const filteredSessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId) && ![session.userName, session.name, session.adSoyad].some((name) => normalizeCleanupName(name) === "nuray"));
+    if (filteredSessions.length !== state.sessions.length) {
+      state.sessions = filteredSessions;
+      changed = true;
+    }
+  }
+  for (const id of targetIds) {
+    state.pendingUserWrites?.delete(id);
+    state.knownRemoteUserIds?.delete(id);
+  }
+  if (changed && typeof writeLocal === "function") writeLocal();
+}
+
 // Açılışta hedef profilleri ve yalnızca bu profillere ait oturumları sunucudan temizle.
 let nurayStartupCleanupStarted = false;
 async function cleanupNurayRecordsOnStartup() {
   if (nurayStartupCleanupStarted || !state.firebaseReady || !state.db) return;
   nurayStartupCleanupStarted = true;
-  const normalizeCleanupName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
-  const protectedNames = new Set(["esma melike dolmus", "omer alp odabas"]);
   try {
     const usersRef = collection(state.db, "teams", TEAM_ID, "users");
     const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
@@ -673,8 +703,9 @@ async function cleanupNurayRecordsOnStartup() {
       getDocsFromServer(sessionsRef)
     ]);
     const targets = remoteUsers.docs.filter((item) => {
-      const name = normalizeCleanupName(item.data().name);
-      return name === "nuray" && !protectedNames.has(name);
+      const data = item.data();
+      const matchingNames = [data.name, data.adSoyad].map(normalizeCleanupName);
+      return matchingNames.includes("nuray") && !matchingNames.some((name) => protectedCleanupNames.has(name));
     });
     if (!targets.length) return;
 
@@ -690,8 +721,8 @@ async function cleanupNurayRecordsOnStartup() {
       await deleteDoc(doc(usersRef, target.id));
     }
 
-    state.users = state.users.filter((user) => !targetIds.has(user.id));
-    if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id));
+    state.users = state.users.filter((user) => !targetIds.has(user.id) && !isNurayProfile(user));
+    if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id) && !isNurayProfile(user));
     state.sessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId));
     for (const id of targetIds) {
       state.pendingUserWrites?.delete(id);
@@ -702,6 +733,7 @@ async function cleanupNurayRecordsOnStartup() {
     render();
   } catch (error) {
     console.error("Nuray hesaplarının açılış temizliği başarısız:", error);
+    nurayStartupCleanupStarted = false;
   }
 }
 
@@ -712,6 +744,8 @@ const nurayCleanupWait = window.setInterval(() => {
 }, 500);
 
 function renderManagerPanel(now = Date.now()) {
+  removeNurayFromLocalState();
+  if (state.firebaseReady) cleanupNurayRecordsOnStartup();
   const panel = $("managerPanel");
   if (!panel) return;
   const authorized = canManageWorkshopLocation();
