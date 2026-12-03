@@ -105,8 +105,40 @@ const prettyDuration = (ms) => { const seconds = ms > 0 ? Math.max(1, Math.ceil(
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
 function readLocal() {
-  try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); state.users = Array.isArray(saved.users) ? saved.users : []; state.users.forEach((user) => { delete user.email; delete user.emailKey; }); state.sessions = Array.isArray(saved.sessions) ? saved.sessions : []; state.rememberMe = saved.rememberMe !== false; state.currentUserId = state.rememberMe ? (saved.currentUserId || null) : null; state.knownRemoteUserIds = new Set(saved.knownRemoteUserIds || []); state.knownRemoteSessionIds = new Set(saved.knownRemoteSessionIds || []); state.deletedUserIds = new Set(saved.deletedUserIds || []); state.deletedSessionIds = new Set(saved.deletedSessionIds || []); state.pendingUserDeletes = new Set(saved.pendingUserDeletes || []); state.pendingSessionDeletes = new Set(saved.pendingSessionDeletes || []); state.pendingUserWrites = new Set(saved.pendingUserWrites || []); state.userIdAliases = saved.userIdAliases || {}; RETIRED_USER_IDS.forEach((id) => { state.deletedUserIds.add(id); state.pendingUserDeletes.add(id); }); PRESERVED_PROFILE_IDS.forEach((id) => { state.deletedUserIds.delete(id); state.pendingUserDeletes.delete(id); }); state.activeSessionId = saved.activeSessionId || null; state.location = saved.location || null; state.deviceId = localStorage.getItem(DEVICE_ID_KEY); if (!state.deviceId) { state.deviceId = crypto.randomUUID ? crypto.randomUUID() : `d-${Date.now()}-${Math.random().toString(36).slice(2)}`; localStorage.setItem(DEVICE_ID_KEY, state.deviceId); } state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null; const owner = state.users.find((user) => user.id === state.deviceOwnerId); if (owner && !owner.deviceId) owner.deviceId = state.deviceId; const localTestUsers = state.users.filter(isNamedTestProfile); const localTestUserIds = new Set(localTestUsers.map((user) => user.id)); localTestUsers.forEach((user) => state.pendingUserDeletes.add(user.id)); state.sessions.filter((session) => localTestUserIds.has(session.userId)).forEach((session) => state.pendingSessionDeletes.add(session.id)); state.sessions.filter((session) => isZeroDurationSession(session)).forEach((session) => state.pendingSessionDeletes.add(session.id)); canonicalizeProfiles(); state.sessions = deduplicateSessions(state.sessions); saveLocal(); }
-  catch { state.users = []; state.sessions = []; state.currentUserId = null; state.activeSessionId = null; }
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+    state.users = Array.isArray(saved.users) ? saved.users : [];
+    state.users.forEach((user) => { delete user.email; delete user.emailKey; });
+    state.sessions = Array.isArray(saved.sessions) ? saved.sessions : [];
+    state.rememberMe = saved.rememberMe !== false;
+    state.currentUserId = state.rememberMe ? (saved.currentUserId || null) : null;
+    state.knownRemoteUserIds = new Set(saved.knownRemoteUserIds || []);
+    state.knownRemoteSessionIds = new Set(saved.knownRemoteSessionIds || []);
+    state.deletedUserIds = new Set(saved.deletedUserIds || []);
+    state.deletedSessionIds = new Set(saved.deletedSessionIds || []);
+    // Drop stale automatic-cleanup queues. Only explicit manager actions enqueue deletions.
+    state.pendingUserDeletes = new Set((saved.pendingUserDeletes || []).filter((id) => state.deletedUserIds.has(id)));
+    state.pendingSessionDeletes = new Set((saved.pendingSessionDeletes || []).filter((id) => state.deletedSessionIds.has(id)));
+    state.pendingUserWrites = new Set(saved.pendingUserWrites || []);
+    state.userIdAliases = saved.userIdAliases || {};
+    RETIRED_USER_IDS.forEach((id) => { state.deletedUserIds.add(id); state.pendingUserDeletes.add(id); });
+    PRESERVED_PROFILE_IDS.forEach((id) => { state.deletedUserIds.delete(id); state.pendingUserDeletes.delete(id); });
+    state.activeSessionId = saved.activeSessionId || null;
+    state.location = saved.location || null;
+    state.deviceId = localStorage.getItem(DEVICE_ID_KEY);
+    if (!state.deviceId) {
+      state.deviceId = crypto.randomUUID ? crypto.randomUUID() : `d-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      localStorage.setItem(DEVICE_ID_KEY, state.deviceId);
+    }
+    state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null;
+    const owner = state.users.find((user) => user.id === state.deviceOwnerId);
+    if (owner && !owner.deviceId) owner.deviceId = state.deviceId;
+    canonicalizeProfiles();
+    state.sessions = deduplicateSessions(state.sessions);
+    saveLocal();
+  } catch {
+    state.users = []; state.sessions = []; state.currentUserId = null; state.activeSessionId = null;
+  }
 }
 function saveLocal() {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases })); }
@@ -252,9 +284,11 @@ function isNamedTestProfile(user) {
 }
 function refreshAfterRemoteSnapshot() {
   reconcileCurrentUser(); render();
-  if (state.usersSnapshotReady && state.sessionsSnapshotReady) cleanupZeroDurationRecords().finally(() => { reconcileCurrentUser(); render(); });
 }
 async function cleanupZeroDurationRecords() {
+  // Automatic profile/session deletion is disabled; only the confirmed manager action deletes records.
+  return false;
+  /*
   if (!state.firebaseReady || state.cleanupPromise) return state.cleanupPromise || false;
   const now = Date.now();
   const knownUserIds = new Set(state.users.map((user) => user.id));
@@ -295,6 +329,7 @@ async function cleanupZeroDurationRecords() {
     } finally { state.cleanupPromise = null; }
   })();
   return state.cleanupPromise;
+  */
 }
 function saveLocation(location, notify = true) {
   state.location = location; saveLocal(); render();
