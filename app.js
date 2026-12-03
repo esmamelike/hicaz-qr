@@ -23,17 +23,69 @@ const DEVICE_ID_KEY = "hicazAtolye_deviceId";
 const TEAM_ID = "hicaz-hyperloop";
 const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
-const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
+const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
 const RETIRED_USER_IDS = ["57275721-4ce6-4b23-b78a-57741027f086", "a5cff2a2-f789-42a1-bf22-afca68f4d242"];
+const PRESERVED_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9", "308bcf06-9084-4c9b-97e9-814941520829"];
 
 const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
-const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && ["esma", "esma melike dolmuş"].includes(String(user.nameKey || user.name || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("tr-TR")));
-const normalizeName = (value) => String(value || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("tr-TR");
-const uniqueUsers = (users = state.users) => { const seen = new Set(); return users.filter((user) => { const keys = [user.id && `id:${user.id}`, normalizeName(user.nameKey || user.name) && `name:${normalizeName(user.nameKey || user.name)}`].filter(Boolean); if (keys.some((key) => seen.has(key))) return false; keys.forEach((key) => seen.add(key)); return true; }); };
+const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && ["esma", "esma melike dolmus"].includes(normalizedProfileName(user)));
+const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
+const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
+const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
+const displayProfileName = (user) => { const name = cleanDisplayName(user?.name); if (!name) return ""; const key = normalizedProfileName(user); return normalizeName(name) === key ? name : cleanDisplayName(user?.nameKey).replace(/(^|\s)\p{L}/gu, (match) => match.toLocaleUpperCase("tr-TR")); };
+const canonicalUserId = (id) => { const seen = new Set(); let current = id; while (state.userIdAliases[current] && !seen.has(current)) { seen.add(current); current = state.userIdAliases[current]; } return current; };
+const uniqueUsers = (users = state.users) => { const seen = new Set(); return users.filter((user) => { const keys = [user.id && `id:${user.id}`, normalizedProfileName(user) && `name:${normalizedProfileName(user)}`].filter(Boolean); if (keys.some((key) => seen.has(key))) return false; keys.forEach((key) => seen.add(key)); return true; }); };
 const memberSessionId = (userId) => `member-total-${userId}`;
 const isMemberSummary = (session) => session?.recordType === "member-summary" || session?.id === memberSessionId(session?.userId);
+function canonicalizeProfiles(profiles = state.users) {
+  const groups = new Map(); const invalid = [];
+  profiles.forEach((profile) => {
+    if (profile?.id && (state.deletedUserIds.has(profile.id) || state.pendingUserDeletes.has(profile.id))) return;
+    const name = displayProfileName(profile);
+    const nameKey = normalizedProfileName(profile);
+    if (!profile?.id || !name || !nameKey || !DEPARTMENTS.includes(profile.department)) { if (profile?.id) invalid.push(profile.id); return; }
+    if (!groups.has(nameKey)) groups.set(nameKey, []);
+    groups.get(nameKey).push({ ...profile, name, nameKey });
+  });
+  const canonical = [];
+  const score = (user) => state.sessions.filter((session) => session.userId === user.id && !isZeroDurationSession(session)).reduce((sum, session) => sum + durationMs(session), 0);
+  for (const [nameKey, group] of groups) {
+    group.sort((a, b) => score(b) - score(a) || Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) || Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)) || (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0));
+    const winner = { ...group[0], nameKey };
+    canonical.push(winner);
+    for (const duplicate of group.slice(1)) {
+      state.userIdAliases[duplicate.id] = winner.id;
+      state.deletedUserIds.add(duplicate.id); state.pendingUserDeletes.add(duplicate.id);
+      state.sessions = state.sessions.map((session) => session.userId === duplicate.id ? { ...session, userId: winner.id } : session);
+      if (state.currentUserId === duplicate.id) state.currentUserId = winner.id;
+      if (state.deviceOwnerId === duplicate.id) state.deviceOwnerId = winner.id;
+    }
+  }
+  Object.keys(state.userIdAliases).forEach((id) => { state.userIdAliases[id] = canonicalUserId(id); });
+  invalid.forEach((id) => { state.deletedUserIds.add(id); state.pendingUserDeletes.add(id); });
+  state.users = canonical;
+  state.sessions = state.sessions.map((session) => canonicalUserId(session.userId) !== session.userId ? { ...session, userId: canonicalUserId(session.userId) } : session);
+  if (state.currentUserId) state.currentUserId = canonicalUserId(state.currentUserId);
+  if (state.deviceOwnerId) state.deviceOwnerId = canonicalUserId(state.deviceOwnerId);
+  return state.users;
+}
+function sessionFingerprint(session) {
+  const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
+  const summary = isMemberSummary(session);
+  return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? JSON.stringify(session.dailyTotals || {}) : ""}`;
+}
+function deduplicateSessions(sessions) {
+  const seen = new Set(); const result = [];
+  for (const session of sessions) {
+    const key = sessionFingerprint(session);
+    if (seen.has(key)) { state.deletedSessionIds.add(session.id); state.pendingSessionDeletes.add(session.id); continue; }
+    seen.add(key); result.push(session);
+  }
+  return result;
+}
 const sessionStartMs = (session) => { const date = asDate(session?.startedAt); return date instanceof Date ? date.getTime() : NaN; };
 const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
@@ -52,35 +104,70 @@ const prettyDuration = (ms) => { const seconds = ms > 0 ? Math.max(1, Math.ceil(
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
 function readLocal() {
-  try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); state.users = Array.isArray(saved.users) ? saved.users : []; state.users.forEach((user) => { delete user.email; delete user.emailKey; }); state.sessions = Array.isArray(saved.sessions) ? saved.sessions : []; state.rememberMe = saved.rememberMe !== false; state.currentUserId = state.rememberMe ? (saved.currentUserId || null) : null; state.knownRemoteUserIds = new Set(saved.knownRemoteUserIds || []); state.knownRemoteSessionIds = new Set(saved.knownRemoteSessionIds || []); state.deletedUserIds = new Set(saved.deletedUserIds || []); state.deletedSessionIds = new Set(saved.deletedSessionIds || []); state.pendingUserDeletes = new Set(saved.pendingUserDeletes || []); state.pendingSessionDeletes = new Set(saved.pendingSessionDeletes || []); state.pendingUserWrites = new Set(saved.pendingUserWrites || []); RETIRED_USER_IDS.forEach((id) => { state.deletedUserIds.add(id); state.pendingUserDeletes.add(id); }); state.activeSessionId = saved.activeSessionId || null; state.location = saved.location || null; state.deviceId = localStorage.getItem(DEVICE_ID_KEY); if (!state.deviceId) { state.deviceId = crypto.randomUUID ? crypto.randomUUID() : `d-${Date.now()}-${Math.random().toString(36).slice(2)}`; localStorage.setItem(DEVICE_ID_KEY, state.deviceId); } state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null; const owner = state.users.find((user) => user.id === state.deviceOwnerId); if (owner && !owner.deviceId) owner.deviceId = state.deviceId; const localTestUsers = state.users.filter(isNamedTestProfile); const localTestUserIds = new Set(localTestUsers.map((user) => user.id)); localTestUsers.forEach((user) => state.pendingUserDeletes.add(user.id)); state.sessions.filter((session) => localTestUserIds.has(session.userId)).forEach((session) => state.pendingSessionDeletes.add(session.id)); state.sessions.filter((session) => isZeroDurationSession(session)).forEach((session) => state.pendingSessionDeletes.add(session.id)); }
+  try { const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}"); state.users = Array.isArray(saved.users) ? saved.users : []; state.users.forEach((user) => { delete user.email; delete user.emailKey; }); state.sessions = Array.isArray(saved.sessions) ? saved.sessions : []; state.rememberMe = saved.rememberMe !== false; state.currentUserId = state.rememberMe ? (saved.currentUserId || null) : null; state.knownRemoteUserIds = new Set(saved.knownRemoteUserIds || []); state.knownRemoteSessionIds = new Set(saved.knownRemoteSessionIds || []); state.deletedUserIds = new Set(saved.deletedUserIds || []); state.deletedSessionIds = new Set(saved.deletedSessionIds || []); state.pendingUserDeletes = new Set(saved.pendingUserDeletes || []); state.pendingSessionDeletes = new Set(saved.pendingSessionDeletes || []); state.pendingUserWrites = new Set(saved.pendingUserWrites || []); state.userIdAliases = saved.userIdAliases || {}; RETIRED_USER_IDS.forEach((id) => { state.deletedUserIds.add(id); state.pendingUserDeletes.add(id); }); PRESERVED_PROFILE_IDS.forEach((id) => { state.deletedUserIds.delete(id); state.pendingUserDeletes.delete(id); }); state.activeSessionId = saved.activeSessionId || null; state.location = saved.location || null; state.deviceId = localStorage.getItem(DEVICE_ID_KEY); if (!state.deviceId) { state.deviceId = crypto.randomUUID ? crypto.randomUUID() : `d-${Date.now()}-${Math.random().toString(36).slice(2)}`; localStorage.setItem(DEVICE_ID_KEY, state.deviceId); } state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null; const owner = state.users.find((user) => user.id === state.deviceOwnerId); if (owner && !owner.deviceId) owner.deviceId = state.deviceId; const localTestUsers = state.users.filter(isNamedTestProfile); const localTestUserIds = new Set(localTestUsers.map((user) => user.id)); localTestUsers.forEach((user) => state.pendingUserDeletes.add(user.id)); state.sessions.filter((session) => localTestUserIds.has(session.userId)).forEach((session) => state.pendingSessionDeletes.add(session.id)); state.sessions.filter((session) => isZeroDurationSession(session)).forEach((session) => state.pendingSessionDeletes.add(session.id)); canonicalizeProfiles(); state.sessions = deduplicateSessions(state.sessions); saveLocal(); }
   catch { state.users = []; state.sessions = []; state.currentUserId = null; state.activeSessionId = null; }
 }
 function saveLocal() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites] })); }
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases })); }
   catch (error) { console.warn("Yerel kayıt yapılamadı; Firestore bağlantısı kullanılacak.", error); }
 }
 function mergeRemoteUsers(remoteUsers) {
   const remoteIds = new Set(remoteUsers.map((user) => user.id));
-  state.knownRemoteUserIds.forEach((id) => { if (!remoteIds.has(id) && state.users.some((user) => user.id === id)) state.deletedUserIds.add(id); });
+  state.knownRemoteUserIds.forEach((id) => {
+    if (remoteIds.has(id)) return;
+    const local = state.users.find((user) => user.id === id);
+    if (!local) return;
+    if ((id === state.currentUserId || id === state.deviceOwnerId) && !isNamedTestProfile(local) && DEPARTMENTS.includes(local.department) && normalizedProfileName(local)) state.pendingUserWrites.add(id);
+    else state.deletedUserIds.add(id);
+  });
   remoteIds.forEach((id) => state.knownRemoteUserIds.add(id));
-  const visibleRemote = remoteUsers.filter((user) => !state.deletedUserIds.has(user.id) && !state.pendingUserDeletes.has(user.id));
-  const localOnly = state.users.filter((user) => (!remoteIds.has(user.id) || state.pendingUserDeletes.has(user.id)) && !state.deletedUserIds.has(user.id) && (state.pendingUserWrites.has(user.id) || state.pendingUserDeletes.has(user.id)));
-  const cleanedRemote = visibleRemote.map((user) => { const cleaned = { ...user }; delete cleaned.email; delete cleaned.emailKey; return cleaned; });
+  const localProfiles = [...state.users];
+  const remoteNameKeys = new Set(remoteUsers.map(normalizedProfileName).filter(Boolean));
+  const localCandidates = state.users.filter((user) => state.pendingUserWrites.has(user.id) && !remoteIds.has(user.id) && !remoteNameKeys.has(normalizedProfileName(user)) && !state.deletedUserIds.has(user.id));
+  const oldSessionOwners = new Map(state.sessions.map((session) => [session.id, session.userId]));
+  canonicalizeProfiles(remoteUsers);
+  state.users = state.users.map((remote) => {
+    const key = normalizedProfileName(remote);
+    const localMatches = localProfiles.filter((user) => normalizedProfileName(user) === key).sort((a, b) => Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) || Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)));
+    const local = localMatches[0];
+    if (local && local.id !== remote.id) {
+      state.userIdAliases[local.id] = remote.id;
+      state.deletedUserIds.add(local.id); state.pendingUserDeletes.add(local.id); state.pendingUserWrites.delete(local.id);
+      if (state.currentUserId === local.id) state.currentUserId = remote.id;
+      if (state.deviceOwnerId === local.id) state.deviceOwnerId = remote.id;
+      state.sessions = state.sessions.map((session) => session.userId === local.id ? { ...session, userId: remote.id } : session);
+    }
+    return { ...local, ...remote, pinHash: remote.pinHash || local?.pinHash || "", deviceId: remote.deviceId || local?.deviceId || "" };
+  });
+  state.sessions.filter((session) => oldSessionOwners.has(session.id) && oldSessionOwners.get(session.id) !== session.userId).forEach((session) => saveSession(session));
+  const remoteCanonicalIds = new Set(state.users.map((user) => user.id));
+  const cleanedRemote = state.users.filter((user) => !state.deletedUserIds.has(user.id) && !state.pendingUserDeletes.has(user.id)).map((user) => { const cleaned = { ...user }; delete cleaned.email; delete cleaned.emailKey; return cleaned; });
+  const localOnly = localCandidates.filter((user) => !remoteCanonicalIds.has(user.id) && !state.pendingUserDeletes.has(user.id));
   state.users = [...cleanedRemote, ...localOnly];
+  canonicalizeProfiles();
   saveLocal();
   localOnly.filter((user) => state.pendingUserWrites.has(user.id) && !state.pendingUserDeletes.has(user.id)).forEach((user) => saveUser(user));
-  visibleRemote.filter((user) => user.email || user.emailKey).forEach((user) => saveUser(user));
+  remoteUsers.filter((user) => user.email || user.emailKey).filter((user) => !state.deletedUserIds.has(user.id)).forEach((user) => saveUser(user));
 }
 function mergeRemoteSessions(remoteSessions) {
   const localById = new Map(state.sessions.map((session) => [session.id, session]));
   const remoteIds = new Set(remoteSessions.map((session) => session.id));
+  const aliasMigratedIds = new Set(remoteSessions.filter((session) => canonicalUserId(session.userId) !== session.userId).map((session) => session.id));
   state.knownRemoteSessionIds.forEach((id) => { if (!remoteIds.has(id) && state.sessions.some((session) => session.id === id)) state.deletedSessionIds.add(id); });
   remoteIds.forEach((id) => state.knownRemoteSessionIds.add(id));
-  const visibleRemote = remoteSessions.filter((session) => !state.deletedSessionIds.has(session.id) && !state.pendingSessionDeletes.has(session.id));
+  const seenFingerprints = new Set();
+  const visibleRemote = remoteSessions.map((session) => canonicalUserId(session.userId) !== session.userId ? { ...session, userId: canonicalUserId(session.userId) } : session).filter((session) => {
+    const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
+    const fingerprint = `${session.userId}|${session.recordType || "legacy"}|${start}|${end}|${Number(session.totalMs) || 0}`;
+    if (seenFingerprints.has(fingerprint)) { state.deletedSessionIds.add(session.id); state.pendingSessionDeletes.add(session.id); return false; }
+    seenFingerprints.add(fingerprint);
+    return !state.deletedSessionIds.has(session.id) && !state.pendingSessionDeletes.has(session.id);
+  });
   const sessionsToSync = [];
   const merged = visibleRemote.map((remote) => {
     const local = localById.get(remote.id);
-    if (!local) return remote;
+    if (!local) { if (aliasMigratedIds.has(remote.id)) sessionsToSync.push(remote); return remote; }
+    if (aliasMigratedIds.has(remote.id) || (local.userId !== remote.userId && state.userIdAliases[local.userId] === remote.userId)) sessionsToSync.push({ ...local, ...remote });
     const localEnd = local.endedAt ? asDate(local.endedAt).getTime() : 0;
     const remoteEnd = remote.endedAt ? asDate(remote.endedAt).getTime() : 0;
     const localStart = sessionStartMs(local); const remoteStart = sessionStartMs(remote);
@@ -88,9 +175,9 @@ function mergeRemoteSessions(remoteSessions) {
     if (localEnd > remoteEnd) { sessionsToSync.push(local); return { ...remote, endedAt: local.endedAt }; }
     return { ...local, ...remote };
   });
-  const localOnly = state.sessions.filter((session) => (!remoteIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) && !state.deletedSessionIds.has(session.id));
+  const localOnly = state.sessions.filter((session) => (!remoteIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) && !state.deletedSessionIds.has(session.id) && state.users.some((user) => user.id === canonicalUserId(session.userId)));
   sessionsToSync.push(...localOnly);
-  state.sessions = [...merged, ...localOnly].sort((a, b) => asDate(b.startedAt) - asDate(a.startedAt));
+  state.sessions = deduplicateSessions([...merged, ...localOnly]).sort((a, b) => asDate(b.startedAt) - asDate(a.startedAt));
   saveLocal();
   sessionsToSync.filter((session) => !isZeroDurationSession(session) && !state.pendingSessionDeletes.has(session.id)).forEach((session) => saveSession(session));
 }
@@ -238,13 +325,40 @@ async function findRemoteDuplicate(field, value) {
   const result = await getDocs(query(collection(state.db, "teams", TEAM_ID, "users"), where(field, "==", value)));
   const item = result.docs[0]; return item ? { id: item.id, ...item.data() } : null;
 }
+async function findRemoteUsersByName(nameKey) {
+  if (!state.firebaseReady || !nameKey) return [];
+  const { collection, getDocs } = state.firestore;
+  const result = await getDocs(collection(state.db, "teams", TEAM_ID, "users"));
+  const matches = result.docs.map((item) => ({ id: item.id, ...item.data() })).filter((user) => normalizedProfileName(user) === nameKey);
+  matches.sort((a, b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0));
+  return matches;
+}
+async function findRemoteUserByName(nameKey) { return (await findRemoteUsersByName(nameKey))[0] || null; }
+function profileData(user) { return { name: user.name, nameKey: normalizeName(user.nameKey || user.name), deviceId: user.deviceId || "", department: user.department, pinHash: user.pinHash || "", createdAt: user.createdAt || new Date().toISOString() }; }
+async function createUserIfAbsent(user) {
+  if (!state.firebaseReady) { state.pendingUserWrites.add(user.id); saveLocal(); return { created: true, user }; }
+  const { doc, runTransaction } = state.firestore;
+  const reference = doc(dbCollection("users"), user.id);
+  return runTransaction(state.db, async (transaction) => {
+    const snapshot = await transaction.get(reference);
+    if (snapshot.exists()) return { created: false, user: { id: snapshot.id, ...snapshot.data() } };
+    transaction.set(reference, profileData(user));
+    return { created: true, user };
+  });
+}
+function useExistingUser(user) {
+  const index = state.users.findIndex((item) => item.id === user.id);
+  if (index < 0) state.users.push(user); else state.users[index] = user;
+  state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || user.id; state.activeSessionId = activeSessionFor(user.id)?.id || null; saveLocal();
+  toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render();
+}
 async function resetPin() {
-  const name = $("resetName").value.trim().replace(/\s+/g, " "); const nameKey = normalizeName(name); const department = $("resetDepartment").value; const newPin = $("resetPin").value.trim();
+  const name = cleanDisplayName($("resetName").value); const nameKey = normalizeName(name); const department = $("resetDepartment").value; const newPin = $("resetPin").value.trim();
   $("pinRecoveryMessage").hidden = false;
   if (name.length < 3 || !DEPARTMENTS.includes(department) || !/^\d{4}$/.test(newPin)) { $("pinRecoveryMessage").textContent = "Adını, kayıtlı birimini ve yeni 4 haneli PIN'ini doğru gir."; return; }
   try {
-    let user = state.users.find((item) => normalizeName(item.nameKey || item.name) === nameKey && item.department === department);
-    if (!user && state.firebaseReady) { const remoteUser = await findRemoteDuplicate("nameKey", nameKey); if (remoteUser?.department === department) user = remoteUser; }
+    let user = state.users.find((item) => normalizedProfileName(item) === nameKey && item.department === department);
+    if (!user && state.firebaseReady) { const remoteUser = await findRemoteUserByName(nameKey); if (remoteUser?.department === department) user = remoteUser; }
     if (!user) { $("pinRecoveryMessage").textContent = !state.firebaseReady ? "Bu cihazda bu profil bulunamadı. Başka cihazdaki hesabı bulmak ve PIN'i eşitlemek için internet bağlantısını aç." : "Bu ad ve birimle eşleşen kayıt bulunamadı. Bilgilerini kontrol et veya takım yöneticine ulaş."; return; }
     user.pinHash = await hashPin(newPin);
     const index = state.users.findIndex((item) => item.id === user.id); if (index < 0) state.users.push(user); else state.users[index] = user;
@@ -261,34 +375,47 @@ async function handleAuth(event) {
   try {
     const pinHash = await hashPin(pin);
     if (state.authMode === "register") {
-      const name = $("fullName").value.trim().replace(/\s+/g, " "); const nameKey = normalizeName(name); const department = $("department").value;
+      const name = cleanDisplayName($("fullName").value); const nameKey = normalizeName(name); const department = $("department").value;
       if (name.length < 3) { errorEl.textContent = "Lütfen adını ve soyadını yaz."; return; }
       if (!DEPARTMENTS.includes(department)) { errorEl.textContent = "Lütfen geçerli bir birim seç."; return; }
       if (firebaseConfig.apiKey && !state.firebaseReady) { errorEl.textContent = "Tekrarlı kayıtları kontrol etmek için bağlantı kurulmasını bekle, sonra yeniden dene."; return; }
-      const duplicate = state.users.find((user) => normalizeName(user.nameKey || user.name) === nameKey);
+      const duplicate = state.users.find((user) => normalizedProfileName(user) === nameKey);
       if (duplicate) {
-        if (duplicate.pinHash === pinHash) { state.currentUserId = duplicate.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || duplicate.id; state.activeSessionId = activeSessionFor(duplicate.id)?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${duplicate.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render(); return; }
+        if (duplicate.pinHash && duplicate.pinHash === pinHash) { useExistingUser(duplicate); return; }
         errorEl.textContent = "Bu isim zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile."; switchMode("login"); $("fullName").value = duplicate.name; return;
       }
       if (state.deviceOwnerId) { errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç."; return; }
       if (state.firebaseReady) {
-        const [remoteNameMatch, remoteDeviceMatch] = await Promise.all([findRemoteDuplicate("nameKey", nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
-        if (remoteNameMatch) {
-          if (remoteNameMatch.pinHash === pinHash) {
-            if (!state.users.some((item) => item.id === remoteNameMatch.id)) state.users.push(remoteNameMatch);
-            state.currentUserId = remoteNameMatch.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || remoteNameMatch.id; state.activeSessionId = activeSessionFor(remoteNameMatch.id)?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${remoteNameMatch.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render(); return;
-          }
+        const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
+        if (remoteNameMatches.length) {
+          const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
+          if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
           errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile."; switchMode("login"); $("fullName").value = remoteNameMatch.name; return;
         }
         if (remoteDeviceMatch) { errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap."; return; }
       }
-      const user = { id: crypto.randomUUID ? crypto.randomUUID() : `u-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`, name, nameKey, deviceId: state.deviceId, department, pinHash, createdAt: new Date().toISOString() };
-      state.users.push(user); state.pendingUserWrites.add(user.id); state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = user.id; state.activeSessionId = null; saveLocal(); await saveUser(user); toast(`Hoş geldin, ${name.split(" ")[0]}!`);
+      const user = { id: stableUserDocumentId(nameKey), name, nameKey, deviceId: state.deviceId, department, pinHash, createdAt: new Date().toISOString() };
+      const creation = await createUserIfAbsent(user);
+      if (!creation.created) {
+        const existing = creation.user;
+        if (existing.pinHash && existing.pinHash === pinHash) { useExistingUser(existing); return; }
+        errorEl.textContent = "Bu ad için hesap zaten oluşturuldu. Yeni belge açılmadı; Giriş yap veya PIN'imi Unuttum seçeneğini kullan."; switchMode("login"); $("fullName").value = existing.name || name; return;
+      }
+      state.users.push(user); state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = user.id; state.activeSessionId = null; saveLocal(); toast(`Hoş geldin, ${name.split(" ")[0]}!`);
     } else {
       const loginKey = normalizeName($("fullName").value);
-      let user = state.users.find((item) => normalizeName(item.nameKey || item.name) === loginKey && item.pinHash === pinHash);
-      if (!user && state.firebaseReady) { const remoteUser = await findRemoteDuplicate("nameKey", loginKey); if (remoteUser?.pinHash === pinHash) { user = remoteUser; state.users.push(remoteUser); } }
-      if (!user) { errorEl.textContent = !state.firebaseReady && !state.users.some((item) => normalizeName(item.nameKey || item.name) === loginKey) ? "Bu cihazda hesap bulunamadı. Farklı cihazdan giriş için internet bağlantısını açıp tekrar dene." : "Ad veya PIN eşleşmedi. Bilgilerini kontrol et ya da PIN'ini yenile."; return; }
+      let account = state.users.find((item) => normalizedProfileName(item) === loginKey) || null;
+      if (state.firebaseReady && (!account || account.pinHash !== pinHash)) {
+        const remoteAccounts = await findRemoteUsersByName(loginKey);
+        const matchingPin = remoteAccounts.find((item) => item.pinHash && item.pinHash === pinHash);
+        if (matchingPin) account = matchingPin;
+        else if (!account) account = remoteAccounts[0] || null;
+      }
+      if (!account) { errorEl.textContent = !state.firebaseReady ? "Bu cihazda bu adla kayıt bulunamadı. İnternet bağlantısını açıp tekrar dene." : "Bu adla kayıt bulunamadı. Adını kontrol et veya Yeni kayıt sekmesini kullan."; return; }
+      if (!account.pinHash) { errorEl.textContent = "Bu hesabın PIN'i henüz ayarlanmamış. PIN'imi Unuttum seçeneğiyle yeni PIN belirle."; return; }
+      if (account.pinHash !== pinHash) { errorEl.textContent = "PIN hatalı. PIN'ini kontrol et veya PIN'imi Unuttum seçeneğini kullan."; return; }
+      const user = account;
+      if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
       state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; const session = activeSessionFor(user.id); state.activeSessionId = session?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
     }
     $("authModal").hidden = true; $("authForm").reset(); render();
