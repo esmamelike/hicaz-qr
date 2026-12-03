@@ -650,6 +650,59 @@ async function deleteManagedUser(userId) {
   }
 }
 
+// Açılışta hedef profilleri ve yalnızca bu profillere ait oturumları sunucudan temizle.
+let nurayStartupCleanupStarted = false;
+async function cleanupNurayRecordsOnStartup() {
+  if (nurayStartupCleanupStarted || !state.firebaseReady || !state.db) return;
+  nurayStartupCleanupStarted = true;
+  const normalizeCleanupName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
+  const protectedNames = new Set(["esma melike dolmus", "omer alp odabas"]);
+  try {
+    const usersRef = collection(state.db, "teams", TEAM_ID, "users");
+    const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
+    const [remoteUsers, remoteSessions] = await Promise.all([
+      getDocsFromServer(usersRef),
+      getDocsFromServer(sessionsRef)
+    ]);
+    const targets = remoteUsers.docs.filter((item) => {
+      const name = normalizeCleanupName(item.data().name);
+      return name === "nuray" && !protectedNames.has(name);
+    });
+    if (!targets.length) return;
+
+    const targetIds = new Set(targets.map((item) => item.id));
+    const relatedSessions = remoteSessions.docs.filter((item) => {
+      const session = item.data();
+      return targetIds.has(session.userId) || targetIds.has(session.profileId);
+    });
+    for (const session of relatedSessions) {
+      await deleteDoc(doc(state.db, "teams", TEAM_ID, "sessions", session.id));
+    }
+    for (const target of targets) {
+      await deleteDoc(doc(usersRef, target.id));
+    }
+
+    state.users = state.users.filter((user) => !targetIds.has(user.id));
+    if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id));
+    state.sessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId));
+    for (const id of targetIds) {
+      state.pendingUserWrites?.delete(id);
+      state.knownRemoteUserIds?.delete(id);
+    }
+    if (typeof writeLocal === "function") writeLocal();
+    if (typeof refreshManagerUsers === "function") await refreshManagerUsers(true);
+    render();
+  } catch (error) {
+    console.error("Nuray hesaplarının açılış temizliği başarısız:", error);
+  }
+}
+
+const nurayCleanupWait = window.setInterval(() => {
+  if (!state.firebaseReady || !state.db) return;
+  window.clearInterval(nurayCleanupWait);
+  cleanupNurayRecordsOnStartup();
+}, 500);
+
 function renderManagerPanel(now = Date.now()) {
   const panel = $("managerPanel");
   if (!panel) return;
