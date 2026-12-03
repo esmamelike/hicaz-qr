@@ -597,6 +597,59 @@ async function refreshManagerUsers(force = false) {
   })();
   return state.managerRefreshPromise;
 }
+// Yönetici silme akışının tek kaynağı: sadece seçilen Firestore profilini ve ona bağlı oturumları siler.
+async function deleteManagedUser(userId) {
+  const user = state.managerUsers?.find((item) => item.id === userId) || state.users.find((item) => item.id === userId);
+  const notify = (message, type = "error") => {
+    if (typeof showToast === "function") showToast(message, type);
+    else window.alert(message);
+  };
+  if (!user) {
+    notify("Silinecek kullanıcı Firestore listesinden bulunamadı. Listeyi yenileyip tekrar deneyin.");
+    return;
+  }
+
+  const normalizeName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
+  const protectedNames = new Set(["esma melike dolmus", "omer alp odabas"]);
+  if (protectedNames.has(normalizeName(user.name))) {
+    notify("Esma Melike Dolmuş ve Ömer Alp Odabaş hesapları bu panelden silinemez.");
+    return;
+  }
+  if (!state.firebaseReady || !state.db) {
+    notify("Firestore bağlantısı hazır değil. Silme işlemi yapılmadı.");
+    return;
+  }
+  if (!confirm(`${user.name} adlı kullanıcının profili ve oturum kayıtları kalıcı olarak silinsin mi?`)) return;
+
+  const usersRef = collection(state.db, "teams", TEAM_ID, "users");
+  const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
+  try {
+    const remoteSessions = await getDocsFromServer(sessionsRef);
+    const ownedSessions = remoteSessions.docs.filter((item) => {
+      const session = item.data();
+      return session.userId === userId || session.profileId === userId;
+    });
+    for (const sessionDoc of ownedSessions) {
+      await deleteDoc(doc(state.db, "teams", TEAM_ID, "sessions", sessionDoc.id));
+    }
+    await deleteDoc(doc(usersRef, userId));
+
+    state.managerUsers = (state.managerUsers || []).filter((item) => item.id !== userId);
+    state.users = state.users.filter((item) => item.id !== userId);
+    state.sessions = state.sessions.filter((item) => item.userId !== userId && item.profileId !== userId);
+    state.pendingUserWrites?.delete(userId);
+    state.knownRemoteUserIds?.delete(userId);
+    if (typeof writeLocal === "function") writeLocal();
+
+    await refreshManagerUsers(true);
+    notify(`${user.name} ve kendisine ait oturum kayıtları silindi.`, "success");
+  } catch (error) {
+    console.error("Yönetici kullanıcı silme işlemi başarısız:", error);
+    const message = error?.message || "Bilinmeyen Firestore hatası.";
+    notify(`Kayıt silinemedi: ${message}`);
+  }
+}
+
 function renderManagerPanel(now = Date.now()) {
   const panel = $("managerPanel");
   if (!panel) return;
