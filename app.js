@@ -24,6 +24,10 @@ const TEAM_ID = "hicaz-hyperloop";
 const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
 const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
+state.managerUsers = [];
+state.managerRefreshPromise = null;
+state.managerRefreshError = "";
+state.managerLastRefresh = 0;
 const RETIRED_USER_IDS = ["57275721-4ce6-4b23-b78a-57741027f086", "a5cff2a2-f789-42a1-bf22-afca68f4d242"];
 const PRESERVED_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9", "308bcf06-9084-4c9b-97e9-814941520829"];
 const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9"];
@@ -372,7 +376,7 @@ async function findRemoteUsersByName(nameKey) {
 async function findRemoteUserByName(nameKey) { return (await findRemoteUsersByName(nameKey))[0] || null; }
 function profileData(user) { return { name: user.name, nameKey: normalizeName(user.nameKey || user.name), deviceId: user.deviceId || "", department: user.department, pinHash: user.pinHash || "", createdAt: user.createdAt || new Date().toISOString() }; }
 async function createUserIfAbsent(user) {
-  if (!state.firebaseReady) { state.pendingUserWrites.add(user.id); saveLocal(); return { created: true, user }; }
+  if (!state.firebaseReady) throw new Error("FIRESTORE_UNAVAILABLE");
   const { doc, runTransaction } = state.firestore;
   const reference = doc(dbCollection("users"), user.id);
   const result = await runTransaction(state.db, async (transaction) => {
@@ -416,7 +420,7 @@ async function handleAuth(event) {
       const name = cleanDisplayName($("fullName").value); const nameKey = normalizeName(name); const department = $("department").value;
       if (name.length < 3) { errorEl.textContent = "Lütfen adını ve soyadını yaz."; return; }
       if (!DEPARTMENTS.includes(department)) { errorEl.textContent = "Lütfen geçerli bir birim seç."; return; }
-      if (firebaseConfig.apiKey && !state.firebaseReady) { errorEl.textContent = "Tekrarlı kayıtları kontrol etmek için bağlantı kurulmasını bekle, sonra yeniden dene."; return; }
+      if (!state.firebaseReady) { errorEl.textContent = "Yeni hesap Firestore'a kaydedilemedi. İnternet bağlantısını kontrol edip yeniden dene."; return; }
       const duplicate = state.users.find((user) => normalizedProfileName(user) === nameKey);
       if (duplicate) {
         if (duplicate.pinHash && duplicate.pinHash === pinHash) { useExistingUser(duplicate); return; }
@@ -457,7 +461,12 @@ async function handleAuth(event) {
       state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; const session = activeSessionFor(user.id); state.activeSessionId = session?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
     }
     $("authModal").hidden = true; $("authForm").reset(); render();
-  } catch (error) { console.error(error); errorEl.textContent = "İşlem tamamlanamadı. Bağlantını kontrol edip yeniden dene."; }
+  } catch (error) {
+    console.error(error);
+    errorEl.textContent = state.authMode === "register"
+      ? "Kayıt Firestore'a yazılamadı. İnternet bağlantısını kontrol et; hesap oluşturulmadı, yeniden deneyebilirsin."
+      : "Giriş doğrulanamadı. Bağlantını kontrol edip yeniden dene.";
+  }
   finally { button.disabled = false; }
 }
 
@@ -566,6 +575,28 @@ function renderDepartmentSummary(now) {
     return `<button type="button" class="department-total${selected ? " selected" : ""}" data-department="${esc(row.department)}" aria-pressed="${selected}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; filtrele"><span class="department-total-rank"><span aria-hidden="true">${medals[index] || ""}</span><b>${index + 1}.</b></span><span class="department-total-name">${esc(row.department)}</span><strong>${prettyDuration(row.total)}</strong><small>${row.members} takım üyesi · filtrele</small></button>`;
   }).join("");
 }
+async function refreshManagerUsers(force = false) {
+  if (!canManageWorkshopLocation() || !state.firebaseReady) return;
+  if (state.managerRefreshPromise) return state.managerRefreshPromise;
+  if (!force && Date.now() - state.managerLastRefresh < 15000) return;
+  state.managerRefreshError = "";
+  state.managerRefreshPromise = (async () => {
+    try {
+      const { collection, getDocsFromServer } = state.firestore;
+      const snapshot = await getDocsFromServer(collection(state.db, "teams", TEAM_ID, "users"));
+      state.managerUsers = snapshot.docs.map((profile) => ({ id: profile.id, ...profile.data() }));
+      state.managerLastRefresh = Date.now();
+    } catch (error) {
+      console.error("Firestore üye listesi alınamadı.", error);
+      state.managerRefreshError = "Firestore üye listesi alınamadı. Bağlantıyı kontrol edip yenilemeyi dene.";
+      state.managerLastRefresh = Date.now();
+    } finally {
+      state.managerRefreshPromise = null;
+      render();
+    }
+  })();
+  return state.managerRefreshPromise;
+}
 function renderManagerPanel(now = Date.now()) {
   const panel = $("managerPanel");
   if (!panel) return;
@@ -577,27 +608,37 @@ function renderManagerPanel(now = Date.now()) {
     list.innerHTML = '<div class="manager-empty">Yönetim işlemleri için Firestore bağlantısı bekleniyor.</div>';
     return;
   }
-  if (!state.usersSnapshotReady || !state.sessionsSnapshotReady) {
-    list.innerHTML = '<div class="manager-empty">Kullanıcı ve oturum kayıtları Firestore’dan yükleniyor…</div>';
+  if (state.managerRefreshPromise) {
+    list.innerHTML = '<div class="manager-empty">Üyeler Firestore’dan yükleniyor…</div>';
     return;
   }
-  const members = uniqueUsers().filter((user) => state.knownRemoteUserIds.has(user.id) || state.pendingUserWrites.has(user.id)).sort((a, b) => a.name.localeCompare(b.name, "tr-TR"));
+  if (state.managerRefreshError && now - state.managerLastRefresh < 15000) {
+    list.innerHTML = `<div class="manager-empty">${esc(state.managerRefreshError)} <button class="manager-action manager-close-action" type="button" data-manager-action="refresh">Yenile</button></div>`;
+    return;
+  }
+  if (now - state.managerLastRefresh >= 15000) {
+    list.innerHTML = '<div class="manager-empty">Üyeler Firestore’dan yenileniyor…</div>';
+    void refreshManagerUsers();
+    return;
+  }
+  const members = [...state.managerUsers].sort((a, b) => String(a.name || a.nameKey || "").localeCompare(String(b.name || b.nameKey || ""), "tr-TR"));
   if (!members.length) { list.innerHTML = '<div class="manager-empty">Kayıtlı üye bulunamadı.</div>'; return; }
   list.innerHTML = members.map((user) => {
     const isFounder = user.id === state.currentUserId || canManageWorkshopLocation(user);
     const active = activeSessionFor(user.id);
+    const displayName = user.name || user.nameKey || "İsimsiz kayıt";
     const closeButton = active
       ? `<button class="manager-action manager-close-action" type="button" data-manager-action="close" data-user-id="${esc(user.id)}">Oturumu Sonlandır</button>`
       : '<span class="manager-inactive-label">Açık oturum yok</span>';
     const deleteButton = isFounder
       ? '<button class="manager-action manager-delete-action" type="button" disabled title="Kurucu hesabı silinemez">Kurucu hesabı korunuyor</button>'
       : `<button class="manager-action manager-delete-action" type="button" data-manager-action="delete" data-user-id="${esc(user.id)}">Kaydı Sil</button>`;
-    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(user.name))}</span><div><strong>${esc(user.name)}</strong><span>${esc(user.department)} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${deleteButton}</div></article>`;
+    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(displayName))}</span><div><strong>${esc(displayName)}</strong><span>${esc(user.department || "Birim belirtilmemiş")} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${deleteButton}</div></article>`;
   }).join("");
 }
 async function deleteManagedUser(userId) {
   if (!canManageWorkshopLocation()) { toast("Bu işlem yalnızca kurucu tarafından yapılabilir.", true); return; }
-  const user = state.users.find((item) => item.id === userId);
+  const user = state.managerUsers?.find((item) => item.id === userId) || state.users.find((item) => item.id === userId);
   if (!user) { toast("Üye kaydı bulunamadı; liste yenilendi.", true); render(); return; }
   if (user.id === state.currentUserId || canManageWorkshopLocation(user)) { toast("Kurucu hesabı silinemez.", true); return; }
   if (!state.firebaseReady || !state.usersSnapshotReady || !state.sessionsSnapshotReady) { toast("Kayıtları Firestore’dan yüklemeyi bekle, sonra yeniden dene.", true); return; }
@@ -710,7 +751,7 @@ function boot() {
     if (!button || button.disabled) return;
     const { managerAction, userId } = button.dataset;
     button.disabled = true;
-    const action = managerAction === "delete" ? deleteManagedUser(userId) : managerAction === "close" ? terminateManagedSessions(userId) : Promise.resolve();
+  const action = managerAction === "refresh" ? refreshManagerUsers(true) : managerAction === "delete" ? deleteManagedUser(userId) : managerAction === "close" ? terminateManagedSessions(userId) : Promise.resolve();
     action.finally(() => { if (button.isConnected) button.disabled = false; });
   });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
