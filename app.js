@@ -125,7 +125,7 @@ const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) =>
 const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
 const dayStartMs = (now = Date.now()) => { const date = new Date(now); date.setHours(0, 0, 0, 0); return date.getTime(); };
 const activeSessionTodayMs = (session, now = Date.now()) => { const start = sessionStartMs(session); return Number.isFinite(start) && !session?.endedAt ? Math.max(0, now - Math.max(start, dayStartMs(now))) : 0; };
-const sessionClockMs = (session, now = Date.now()) => (session && !session.endedAt ? activeSessionTodayMs(session, now) : 0);
+const sessionClockMs = (session, now = Date.now()) => { if (!session || session.endedAt) return 0; const start = sessionStartMs(session); return Number.isFinite(start) ? Math.max(0, now - start) : 0; };
 const todayTotalMs = (userId, now = Date.now()) => {
   const todayKey = localDateKey(new Date(now));
   return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => {
@@ -280,7 +280,7 @@ function mergeRemoteSessions(remoteSessions) {
     const localStart = sessionStartMs(local); const remoteStart = sessionStartMs(remote);
     if (isMemberSummary(local) && (Number(local.totalMs || 0) > Number(remote.totalMs || 0) || localStart > remoteStart || localEnd > remoteEnd)) { const keepTotal = Math.max(Number(local.totalMs) || 0, Number(remote.totalMs) || 0); const mergedSummary = { ...remote, ...local, totalMs: keepTotal }; sessionsToSync.push(mergedSummary); return mergedSummary; }
     if (localEnd > remoteEnd) { sessionsToSync.push(local); return { ...remote, endedAt: local.endedAt }; }
-    return { ...local, ...remote };
+    return { ...remote, ...local, startedAt: Math.max(Number.isFinite(localStart) ? localStart : 0, Number.isFinite(remoteStart) ? remoteStart : 0) };
   });
   const localOnly = state.sessions.filter((session) => (!remoteIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) && !state.deletedSessionIds.has(session.id) && state.users.some((user) => user.id === canonicalUserId(session.userId)));
   sessionsToSync.push(...localOnly);
@@ -1236,3 +1236,4 @@ function boot() {
 }
 try { boot(); }
 catch (error) { console.error("App startup failed:", error); }
+
