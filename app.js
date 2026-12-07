@@ -720,32 +720,38 @@ function setQrSessionMarker(value) {
 const QR_CLOSE_MESSAGE = "QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.";
 // Yeni oturum kaydı: başlangıç = şimdi. Önceki toplamlar (totalMs, dailyTotals) korunur ama sayaca eklenmez.
 function startMemberSession(user, startedAt = Date.now()) {
-  closeActiveSessionsNow(user, startedAt).forEach((stale) => { void saveSession(stale); });
+  if (!user) return null;
+  const startNow = Number.isFinite(Number(startedAt)) ? Number(startedAt) : Date.now();
+  closeActiveSessionsNow(user, startNow).forEach((stale) => { void saveSession(stale); });
   const sessionId = memberSessionId(user.id);
   let session = state.sessions.find((item) => item.id === sessionId);
-  if (!session) { session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {} }; state.sessions.unshift(session); }
+  if (!session) {
+    session = { id: sessionId, userId: user.id, recordType: "member-summary" };
+    state.sessions.unshift(session);
+  }
   Object.assign(session, {
     userId: user.id, recordType: "member-summary",
-    totalMs: Math.max(0, Number(session.totalMs) || 0), dailyTotals: { ...(session.dailyTotals || {}) },
-    startedAt, startTime: startedAt, sessionStartTime: startedAt, sessionDate: localDateKey(new Date(startedAt)),
+    totalMs: 0, dailyTotals: {},
+    startedAt: startNow, startTime: startNow, sessionStartTime: startNow,
+    sessionDate: localDateKey(new Date(startNow)),
     endedAt: null, activeSession: true, isInside: true
   });
   state.activeSessionId = session.id;
   return session;
 }
-// Kullanıcının tüm açık oturumlarını yerelde kapatır; geçen süreyi kullanıcı toplamına ve günlük toplamlara ekler.
-// Birim toplamları üyelerin toplamlarından türediği için Elektronik / Yazılım / Mekanik kartları da güncellenir.
 function closeActiveSessionsNow(user, endedAt = Date.now()) {
+  const endNow = Number.isFinite(Number(endedAt)) ? Number(endedAt) : Date.now();
   const sessions = user ? activeSessionsFor(user.id) : [];
   sessions.forEach((session) => {
     const startedAt = sessionStartMs(session);
-    const elapsed = Math.max(1000, endedAt - startedAt);
+    const safeStart = Number.isFinite(startedAt) ? startedAt : endNow;
+    const elapsed = Math.max(0, endNow - safeStart);
     if (isMemberSummary(session)) {
-      session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
-      session.dailyTotals = { ...(session.dailyTotals || {}) };
-      addElapsedByLocalDay(session.dailyTotals, startedAt, Math.max(endedAt, startedAt + elapsed));
+      session.totalMs = elapsed;
+      session.dailyTotals = {};
+      addElapsedByLocalDay(session.dailyTotals, safeStart, Math.max(endNow, safeStart + elapsed));
     }
-    session.endedAt = Math.max(endedAt, startedAt);
+    session.endedAt = Math.max(endNow, safeStart);
     session.sessionStartTime = null; session.activeSession = false; session.isInside = false;
   });
   if (sessions.length) { state.activeSessionId = null; state.outsideLocationSamples = 0; }
@@ -758,7 +764,6 @@ async function syncClosedSessions(closedSessions, reason) {
   else if (reason) toast(reason);
   return !failed;
 }
-// Firestore oturum/profil verisi gelene kadar bekler (en fazla 6 sn); böylece uzaktaki eski açık oturum kaçmaz.
 function waitForSessionData(maxWaitMs = 6000) {
   return new Promise((resolve) => {
     const begin = Date.now();
@@ -769,8 +774,6 @@ function waitForSessionData(maxWaitMs = 6000) {
     tick();
   });
 }
-// Tek giriş noktası (form girişi ve QR/link): eski açık oturumu kapat -> konumu doğrula -> yeni oturumu şimdi, 00:00:00'dan başlat.
-// Dönüş: "started" | "blocked" (atölye dışı) | "aborted" (çıkış yapıldı) | "busy".
 async function beginWorkshopSession(user, source = "login") {
   if (!user) return "aborted";
   if (state.sessionStartBusy) return "busy";
@@ -782,7 +785,7 @@ async function beginWorkshopSession(user, source = "login") {
     closed.push(...closeActiveSessionsNow(user));
     if (closed.length) { saveLocal(); render(); }
     await waitForSessionData();
-    closed.push(...closeActiveSessionsNow(user)); // uzaktan sonradan gelen eski açık oturum
+    closed.push(...closeActiveSessionsNow(user));
     if (closed.length) { saveLocal(); render(); }
     if (!stillValid()) return "aborted";
     const check = await verifyWorkshopLocation();
@@ -806,7 +809,6 @@ async function beginWorkshopSession(user, source = "login") {
     render();
   }
 }
-// Konum izleyici: atölye dışı doğrulanınca açık oturumu kapatır.
 async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının dışında olduğun doğrulandı; oturum süren kaydedildi.") {
   const user = currentUser();
   if (!user) return false;
@@ -837,17 +839,20 @@ async function checkActiveWorkshopLocation() {
     }
   } finally { state.locationCheckBusy = false; }
 }
-function signOut() {
+async function signOut() {
   const user = currentUser();
-  state.sessionEpoch += 1;                                  // bekleyen oturum başlatmalarını iptal et
-  const closedSessions = closeActiveSessionsNow(user);      // açık oturumu kapat, süreyi toplama ekle
-  state.currentUserId = null; state.activeSessionId = null; // aktif oturum kaydını temizle
+  state.sessionEpoch += 1;
+  const closedSessions = closeActiveSessionsNow(user);
+  state.currentUserId = null; state.activeSessionId = null;
   state.qrResultMessage = ""; state.qrEntryPending = false; state.qrPositionPromise = null; state.outsideLocationSamples = 0;
   setQrSessionMarker("done");
-  saveLocal(); render();                                    // kullanıcı yok -> sayaç 00:00:00
+  saveLocal(); render();
   openAuth(state.users.length ? "login" : "register");
-  if (closedSessions.length) void syncClosedSessions(closedSessions, "Hesaptan çıkış yapıldı; atölye oturumu kapatıldı ve süre kaydedildi.").catch((error) => console.error("Çıkış oturumu eşitlenemedi:", error));
-  else toast("Hesaptan çıkış yapıldı.");
+  if (closedSessions.length) {
+    await syncClosedSessions(closedSessions, "Hesaptan çıkış yapıldı; atölye oturumu kapatıldı ve süre kaydedildi.").catch((error) => console.error("Çıkış oturumu eşitlenemedi:", error));
+  } else {
+    toast("Hesaptan çıkış yapıldı.");
+  }
 }
 function renderActive() {
   const active = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter).map((user) => activeSessionFor(user.id)).filter(Boolean).sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
