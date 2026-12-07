@@ -30,6 +30,7 @@ state.managerUsers = [];
 state.qrEntryPending = false;
 state.qrEntryBusy = false;
 state.qrRetryHandle = null;
+state.qrActionCompleted = false;
 state.qrResultMessage = "";
 state.qrPositionPromise = null;
 state.firebaseConnecting = true;
@@ -632,14 +633,17 @@ async function toggleQRSession() {
   // Profil seçimi/girişi tamamlanmadan QR isteğini tüketme; kullanıcı hazır olduğunda
   // profil ve oturum snapshot'larından sonra aynı istek yeniden işlenir.
   if (!currentUser()) return false;
+  state.qrActionCompleted = false;
   state.qrEntryBusy = true;
   try {
     const user = currentUser();
     const existing = activeSessionFor(user.id);
     if (existing) {
       state.qrResultMessage = "Çıkış yapıldı, süre kaydedildi.";
-      await closeSessionAfterLeavingWorkshop("QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.");
+      const closeWrite = closeSessionAfterLeavingWorkshop("QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.");
+      state.qrActionCompleted = true;
       toast(state.qrResultMessage);
+      void closeWrite.catch((error) => console.error("QR çıkış eşitlemesi başarısız:", error));
       return true;
     }
     observeQrEntryLocation();
@@ -656,6 +660,7 @@ async function toggleQRSession() {
     }
     state.activeSessionId = session.id;
     state.qrResultMessage = "Giriş yapıldı, süre başladı.";
+    state.qrActionCompleted = true;
     state.outsideLocationSamples = 0;
     state.lastLocationCheckAt = Date.now();
     saveLocal(); render();
@@ -675,9 +680,10 @@ async function toggleQRSession() {
     return false;
   } finally {
     state.checkBusy = false;
-    state.qrEntryPending = false;
+    state.qrEntryPending = !state.qrActionCompleted;
     state.qrEntryBusy = false;
     state.qrPositionPromise = null;
+    if (state.qrActionCompleted) setQrSessionMarker("done");
     try {
       const cleanUrl = new URL(window.location.href);
       const acceptedQrKeys = new Set(["workshopqr", "qr", "code", "atolye"]);
@@ -688,6 +694,11 @@ async function toggleQRSession() {
   }
 }
 function processPendingWorkshopQr() { return toggleQRSession(); }
+function qrSessionMarkerKey() { return "hicazQrSession:" + window.location.origin + window.location.pathname; }
+function setQrSessionMarker(value) {
+  try { sessionStorage.setItem(qrSessionMarkerKey(), value); }
+  catch (error) { console.warn("QR tek-sefer durumu kaydedilemedi:", error); }
+}
 async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının dışında olduğun doğrulandı; oturum süren kaydedildi.") {
   const user = currentUser();
   if (!user || state.checkBusy) return;
@@ -1104,27 +1115,26 @@ function captureWorkshopQrRequest() {
     const accepted = new Set(["workshopqr", "qr", "code", "atolye"]);
     matchedKeys = [...new Set([...url.searchParams.keys()].filter((key) => accepted.has(key.toLowerCase())))];
     const navigationType = performance.getEntriesByType("navigation")[0]?.type || "navigate";
-    const markerKey = "hicazQrProcessed:" + window.location.origin + window.location.pathname;
-    let alreadyProcessed = false;
-    try { alreadyProcessed = sessionStorage.getItem(markerKey) === "1"; }
+    const markerKey = qrSessionMarkerKey();
+    let marker = "";
+    try { marker = sessionStorage.getItem(markerKey) || ""; }
     catch (error) { console.warn("QR tek-sefer işareti okunamadı:", error); }
     if (matchedKeys.length) {
       matchedKeys.forEach((key) => url.searchParams.delete(key));
       try { window.history.replaceState({}, "", url); }
       catch (error) { console.warn("QR parametresi adres çubuğundan temizlenemedi:", error); }
-      if (navigationType === "reload" && alreadyProcessed) return false;
-      try { sessionStorage.setItem(markerKey, "1"); }
-      catch (error) { console.warn("QR tek-sefer işareti kaydedilemedi:", error); }
+      if (navigationType === "reload" && marker === "done") return false;
+      setQrSessionMarker("pending");
       return true;
     }
+    if (marker === "pending") return true;
 
     // Parametresiz, başka bir siteden gelen tarama bağlantısını bir kez işle.
     // Reload/back-forward sırasında aynı dış referrer yeniden tetiklemesin.
     const referrer = document.referrer ? new URL(document.referrer) : null;
     if (!referrer || referrer.origin === window.location.origin) return false;
-    if (navigationType === "reload" || (navigationType === "back_forward" && alreadyProcessed)) return false;
-    try { sessionStorage.setItem(markerKey, "1"); }
-    catch (error) { console.warn("QR tek-sefer işareti kaydedilemedi:", error); }
+    if (navigationType === "reload" || (navigationType === "back_forward" && marker === "done")) return false;
+    setQrSessionMarker("pending");
     return true;
   } catch (error) {
     console.error("QR bağlantısı okunamadı:", error);
