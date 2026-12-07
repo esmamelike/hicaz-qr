@@ -26,7 +26,7 @@ const DEVICE_ID_KEY = "hicazAtolye_deviceId";
 const TEAM_ID = "hicaz-hyperloop";
 const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
-const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, locationReady: false, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, sessionResetReady: false, sessionResetVersion: null, sessionResetPromise: null, cleanupPromise: null, checkBusy: false, locationCheckBusy: false, qrStream: null, qrFrame: 0, qrEntryPending: false, timerHandle: null, locationMonitorHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
+const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, locationReady: false, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, sessionResetReady: false, sessionResetVersion: null, sessionResetPromise: null, cleanupPromise: null, checkBusy: false, locationCheckBusy: false, qrEntryPending: false, timerHandle: null, locationMonitorHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
 state.managerUsers = [];
 state.managerRefreshPromise = null;
 state.managerRefreshError = "";
@@ -107,7 +107,7 @@ const formatTime = (value) => { const date = asDate(value); return Number.isFini
 const durationMs = (session, now = Date.now()) => { const start = sessionStartMs(session); if (isMemberSummary(session)) { const saved = Math.max(0, Number(session.totalMs) || 0); return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start); } const end = session?.endedAt ? asDate(session.endedAt).getTime() : now; return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0; };
 const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
-const todayTotalMs = (userId, now = Date.now()) => { const todayKey = localDateKey(new Date(now)); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt && localDateKey(session.startedAt) === todayKey ? Math.max(0, now - sessionStartMs(session)) : 0); return localDateKey(session.startedAt) === todayKey ? sum + durationMs(session, now) : sum; }, 0); };
+const todayTotalMs = (userId, now = Date.now()) => { const today = new Date(now); today.setHours(0, 0, 0, 0); const todayStart = today.getTime(); const todayEnd = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime(); const todayKey = localDateKey(today); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : now; const overlapToday = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.min(end, todayEnd) - Math.max(start, todayStart)) : 0; if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt ? overlapToday : 0); return sum + overlapToday; }, 0); };
 const prettyDuration = (ms) => { const minutes = ms > 0 ? Math.max(1, Math.ceil(ms / 60000)) : 0; return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`; };
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
@@ -234,28 +234,8 @@ async function resetLegacySessionsOnce() {
   if (state.sessionResetReady) return true;
   if (state.sessionResetPromise) return state.sessionResetPromise;
   state.sessionResetPromise = (async () => {
-    const { collection, deleteDoc, doc, getDocFromServer, getDocsFromServer, serverTimestamp, setDoc } = state.firestore;
-    const markerRef = doc(state.db, "teams", TEAM_ID, "settings", "qr-location-session-reset-v1");
-    const marker = await getDocFromServer(markerRef);
-    if (!marker.exists()) {
-      const usersRef = collection(state.db, "teams", TEAM_ID, "users");
-      const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
-      const [usersSnapshot, sessionsSnapshot] = await Promise.all([getDocsFromServer(usersRef), getDocsFromServer(sessionsRef)]);
-      for (let index = 0; index < sessionsSnapshot.docs.length; index += 100) {
-        await Promise.all(sessionsSnapshot.docs.slice(index, index + 100).map((session) => deleteDoc(doc(sessionsRef, session.id))));
-      }
-      for (let index = 0; index < usersSnapshot.docs.length; index += 100) {
-        await Promise.all(usersSnapshot.docs.slice(index, index + 100).map((profile) => setDoc(doc(usersRef, profile.id), { totalMs: 0, dailyTotals: {} }, { merge: true })));
-      }
-      await setDoc(markerRef, { version: SESSION_RESET_VERSION, completedAt: serverTimestamp() });
-    }
-
+    await cleanupPreviousBrokenSessions();
     if (state.sessionResetVersion !== SESSION_RESET_VERSION) {
-      state.sessions = [];
-      state.activeSessionId = null;
-      state.knownRemoteSessionIds.clear();
-      state.deletedSessionIds.clear();
-      state.pendingSessionDeletes.clear();
       state.sessionResetVersion = SESSION_RESET_VERSION;
       saveLocal();
     }
@@ -268,6 +248,48 @@ async function resetLegacySessionsOnce() {
     return false;
   }).finally(() => { state.sessionResetPromise = null; });
   return state.sessionResetPromise;
+}
+
+async function cleanupPreviousBrokenSessions() {
+  const { collection, deleteDoc, doc, getDocsFromServer, setDoc } = state.firestore;
+  const usersRef = collection(state.db, "teams", TEAM_ID, "users");
+  const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
+  const [usersSnapshot, sessionsSnapshot] = await Promise.all([getDocsFromServer(usersRef), getDocsFromServer(sessionsRef)]);
+  const userIds = new Set(usersSnapshot.docs.map((profile) => profile.id));
+  const deleteIds = new Set();
+  const repairs = [];
+  const now = Date.now();
+  const invalidRecord = (session) => {
+    if (!session?.userId || !userIds.has(session.userId)) return true;
+    const startMs = sessionStartMs(session);
+    const endMs = session.endedAt ? asDate(session.endedAt).getTime() : NaN;
+    const summary = isMemberSummary(session);
+    const hasSavedTime = Math.max(0, Number(session.totalMs) || 0) > 0 || Object.values(session.dailyTotals || {}).some((value) => Number(value) > 0);
+    if (summary && !Number.isFinite(startMs)) return !hasSavedTime;
+    if (!summary) return !Number.isFinite(startMs) || !Number.isFinite(endMs) && Boolean(session.endedAt) || !session.endedAt || endMs <= startMs;
+    return Boolean(session.endedAt) && endMs <= startMs && !hasSavedTime;
+  };
+
+  for (const item of sessionsSnapshot.docs) {
+    const session = { id: item.id, ...item.data() };
+    if (invalidRecord(session)) deleteIds.add(item.id);
+    else if (isMemberSummary(session) && !Number.isFinite(sessionStartMs(session))) {
+      repairs.push(setDoc(doc(sessionsRef, item.id), { startedAt: new Date(now), endedAt: new Date(now) }, { merge: true }));
+    }
+  }
+  await Promise.all(repairs);
+  const deleteList = [...deleteIds];
+  for (let index = 0; index < deleteList.length; index += 100) {
+    await Promise.all(deleteList.slice(index, index + 100).map((id) => deleteDoc(doc(sessionsRef, id))));
+  }
+  state.sessions = state.sessions.filter((session) => !invalidRecord(session) && !deleteIds.has(session.id));
+  for (const id of deleteIds) {
+    state.knownRemoteSessionIds.delete(id);
+    state.deletedSessionIds.delete(id);
+    state.pendingSessionDeletes.delete(id);
+    if (state.activeSessionId === id) state.activeSessionId = null;
+  }
+  saveLocal();
 }
 
 async function connectFirebase() {
@@ -321,7 +343,7 @@ function saveUser(user) {
 function saveSession(session) {
   if (!state.firebaseReady) { saveLocal(); return Promise.resolve(); }
   const { doc, setDoc } = state.firestore;
-  const data = { userId: session.userId, startedAt: asDate(session.startedAt) };
+  const data = { userId: session.userId, startedAt: asDate(session.startedAt), startTime: asDate(session.startedAt) };
   if (session.endedAt) data.endedAt = asDate(session.endedAt);
   else if (isMemberSummary(session)) data.endedAt = state.firestore.deleteField();
   if (isMemberSummary(session)) { data.recordType = "member-summary"; data.totalMs = Math.max(0, Number(session.totalMs) || 0); data.dailyTotals = session.dailyTotals || {}; }
@@ -614,17 +636,17 @@ async function startSessionFromQr() {
   if (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady) { toast("Üye, oturum ve atölye konumu verileri yükleniyor. Biraz sonra tekrar dene.", true); return false; }
   if (activeSessionFor(user.id)) { toast("Atölye oturumun zaten açık; konumun otomatik kontrol ediliyor."); return false; }
   state.checkBusy = true;
-  const button = $("qrScanButton"); if (button) button.disabled = true;
   try {
     if (!(await checkLocation())) return false;
     const startedAt = Date.now();
     const sessionId = memberSessionId(user.id);
     let session = state.sessions.find((item) => item.id === sessionId);
     if (!session) {
-      session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {}, startedAt, endedAt: null };
+      session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {}, startedAt, startTime: startedAt, endedAt: null };
       state.sessions.unshift(session);
     } else {
       session.startedAt = startedAt;
+      session.startTime = startedAt;
       session.endedAt = null;
       session.recordType = "member-summary";
       session.totalMs = Math.max(0, Number(session.totalMs) || 0);
@@ -641,67 +663,7 @@ async function startSessionFromQr() {
     return false;
   } finally {
     state.checkBusy = false;
-    if (button) button.disabled = false;
     render();
-  }
-}
-
-function isWorkshopQrPayload(payload) {
-  const raw = String(payload || "").trim();
-  if (raw.toLocaleLowerCase("tr-TR") === "hicaz-hyperloop-atolye" || raw.toLocaleLowerCase("tr-TR") === `hicaz-atolye:${WORKSHOP_QR_TOKEN}`) return true;
-  try {
-    const url = new URL(raw, window.location.href);
-    return url.origin === window.location.origin && (url.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN || (url.pathname === window.location.pathname && !url.searchParams.has("workshopQR")));
-  } catch { return false; }
-}
-
-function stopQrScanner() {
-  if (state.qrFrame) cancelAnimationFrame(state.qrFrame);
-  state.qrFrame = 0;
-  state.qrStream?.getTracks().forEach((track) => track.stop());
-  state.qrStream = null;
-  const video = $("qrVideo");
-  if (video) { video.pause(); video.srcObject = null; video.hidden = true; }
-  const button = $("qrScanButton"); if (button) button.textContent = "Atölye QR Kodunu Tara";
-}
-
-async function startQrScanner() {
-  if (!currentUser()) { openAuth("login"); toast("QR kodunu okutmak için önce giriş yap.", true); return; }
-  if (!state.sessionResetReady && !(await resetLegacySessionsOnce())) return;
-  if (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady) { toast("Üye, oturum ve atölye konumu verileri yükleniyor. Biraz sonra tekrar dene.", true); return; }
-  if (activeSession()) { toast("Oturumun zaten açık; çıkış konumla otomatik yapılır."); return; }
-  if (!("BarcodeDetector" in window) || !navigator.mediaDevices?.getUserMedia) {
-    toast("Bu tarayıcı QR kamera taramasını desteklemiyor. Atölye QR bağlantısını açarak devam et.", true);
-    return;
-  }
-  const button = $("qrScanButton");
-  const video = $("qrVideo");
-  try {
-    const detector = new BarcodeDetector({ formats: ["qr_code"] });
-    state.qrStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
-    video.srcObject = state.qrStream;
-    video.hidden = false;
-    video.style.cssText = "display:block;width:min(100%,360px);margin:16px auto;border-radius:16px;";
-    await video.play();
-    button.textContent = "Kamera açık · QR kodunu göster";
-    const scanFrame = async () => {
-      if (!state.qrStream) return;
-      try {
-        const codes = await detector.detect(video);
-        if (codes.length) {
-          stopQrScanner();
-          if (isWorkshopQrPayload(codes[0].rawValue)) await startSessionFromQr();
-          else toast("Bu QR kod Hicaz Hyperloop atölye kodu değil.", true);
-          return;
-        }
-      } catch (error) { console.warn("QR tarama devam ediyor:", error); }
-      state.qrFrame = requestAnimationFrame(scanFrame);
-    };
-    state.qrFrame = requestAnimationFrame(scanFrame);
-  } catch (error) {
-    stopQrScanner();
-    console.error("QR kamera açılamadı:", error);
-    toast("Kameraya erişilemedi. Kamera iznini açıp tekrar dene.", true);
   }
 }
 
@@ -710,8 +672,14 @@ async function processPendingWorkshopQr() {
   if (!state.sessionResetReady && !(await resetLegacySessionsOnce())) return;
   state.qrEntryPending = false;
   const cleanUrl = new URL(window.location.href);
-  cleanUrl.searchParams.delete("workshopQR");
-  window.history.replaceState({}, "", cleanUrl);
+  if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
+    cleanUrl.searchParams.delete("workshopQR");
+    window.history.replaceState({}, "", cleanUrl);
+  }
+  if (activeSessionFor(state.currentUserId)) {
+    await checkActiveLocation();
+    return;
+  }
   await startSessionFromQr();
 }
 
@@ -1053,11 +1021,6 @@ function render() {
     $("headerName").textContent = user.name.split(" ")[0]; $("avatarInitials").textContent = initials(user.name); $("greeting").innerHTML = `Merhaba, ${esc(user.name.split(" ")[0])}<span>.</span>`; $("welcomeSub").textContent = `${user.department} birimi · Bugünkü çalışmana hoş geldin.`; $("departmentPill").textContent = user.department.toLocaleUpperCase("tr-TR");
   } else { $("headerName").textContent = "Misafir"; $("avatarInitials").textContent = "HH"; $("greeting").innerHTML = `Merhaba<span>.</span>`; $("welcomeSub").textContent = "Atölye çalışmalarını takip etmeye hazır mısın?"; $("departmentPill").textContent = "BİRİMİN"; }
   const isCheckedIn = Boolean(session);
-  const qrButton = $("qrScanButton");
-  qrButton.hidden = !user || isCheckedIn;
-  const qrReady = state.sessionResetReady && state.usersSnapshotReady && state.sessionsSnapshotReady && state.locationReady;
-  qrButton.disabled = !qrReady || state.checkBusy;
-  qrButton.textContent = qrReady ? "Atölye QR Kodunu Tara" : "Atölye verileri yükleniyor…";
   if (isCheckedIn) {
     activeCard.classList.add("is-active"); $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE"; $("statusTitle").textContent = "Atölyedesin, kolay gelsin!"; $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Çıkış konumunla otomatik yapılacak`; $("timer").textContent = prettyDuration(durationMs(session, now)); $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
   } else {
@@ -1086,8 +1049,8 @@ function setRankingView(view) {
 }
 function boot() {
   readLocal(); setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
-  state.qrEntryPending = new URLSearchParams(window.location.search).get("workshopQR") === WORKSHOP_QR_TOKEN;
-  $("authForm").addEventListener("submit", handleAuth); $("qrScanButton").addEventListener("click", startQrScanner); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
+  state.qrEntryPending = true;
+  $("authForm").addEventListener("submit", handleAuth); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
   document.querySelectorAll(".ranking-switch-button").forEach((button) => button.addEventListener("click", () => setRankingView(button.dataset.rankingView)));
@@ -1111,7 +1074,7 @@ function boot() {
   $("resetPin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date()); render(); state.timerHandle = setInterval(render, 1000);
   state.locationMonitorHandle = setInterval(checkActiveLocation, LOCATION_CHECK_INTERVAL_MS);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkActiveLocation(); else stopQrScanner(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void checkActiveLocation(); });
   window.addEventListener("focus", () => void checkActiveLocation());
   const cached = currentUser(); if (!cached) openAuth(state.users.length ? "login" : "register"); else { $("authModal").hidden = true; }
   connectFirebase();

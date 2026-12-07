@@ -65,15 +65,13 @@
             <p class="status-detail" id="statusDetail">Hazır olduğunda giriş yaparak süreni başlat.</p>
             <div class="timer" id="timer" aria-live="polite" style="font-size:clamp(18px,2.8vw,34px);line-height:1.25;white-space:normal">0 gün 0 saat 0 dakika</div>
             <div class="timer-caption" id="timerCaption">GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA</div>
-            <button class="check-button" id="qrScanButton" type="button">Atölye QR Kodunu Tara</button>
-            <video id="qrVideo" aria-label="Atölye QR kodu tarama kamerası" playsinline hidden></video>
-            <p class="privacy-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 1 1 8 0v2h1v7H3V7h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z"/></svg> QR kodu ve atölye konumu doğrulandığında oturum açılır; çıkış konumla otomatik yapılır</p>
+            <p class="privacy-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 1 1 8 0v2h1v7H3V7h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z"/></svg> QR bağlantısıyla veya sayfa açıldığında konumun doğrulanır; atölyedeysen oturum otomatik başlar</p>
           </div>
           <div class="card-footer"><span id="lastAction">Bugünkü çalışmanı takip et</span><span class="secure-label"><i></i> ZAMAN TAKİBİ AKTİF</span></div>
         </article>
 
         <aside class="side-column">
-          <article class="summary-card"><div class="summary-heading"><span class="summary-icon purple">◷</span><span class="summary-label">TOPLAM ÇALIŞMA SÜREN</span></div><div class="summary-value" id="totalTime">0 gün 0 saat 0 dakika</div><div class="summary-foot"><span class="foot-dot"></span> Tüm atölye çalışmaların</div><div class="summary-rule"></div><div class="summary-bottom"><span>Bugünkü oturum</span><strong id="todayTime">0 gün 0 saat 0 dakika</strong></div></article>
+          <article class="summary-card"><div class="summary-heading"><span class="summary-icon purple">◷</span><span class="summary-label">TOPLAM ÇALIŞMA SÜREN</span></div><div class="summary-value" id="totalTime" style="font-size:clamp(16px,1.8vw,24px);line-height:1.35;white-space:normal">0 gün 0 saat 0 dakika</div><div class="summary-foot"><span class="foot-dot"></span> Tüm atölye çalışmaların</div><div class="summary-rule"></div><div class="summary-bottom"><span>Bugünkü oturum</span><strong id="todayTime" style="font-size:clamp(13px,1.3vw,17px)">0 gün 0 saat 0 dakika</strong></div></article>
           <article class="tip-card"><div class="tip-star" aria-hidden="true">✳</div><div class="tip-copy"><strong>Birlikte daha hızlıyız.</strong><p>Attığın her adım takımı hedefe yaklaştırır.</p></div></article>
           <article class="location-card" id="locationCard"><span class="location-icon">⌖</span><div class="location-copy"><strong>Atölye konumu</strong><p id="locationText">Önce atölye GPS konumunu ayarla</p></div><span class="location-state" id="locationState">KONUM GEREKLİ</span><button class="set-location-button" id="setLocationButton" type="button">Şu Anki Konumumu Atölye Olarak Ayarla</button></article>
         </aside>
