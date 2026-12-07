@@ -596,7 +596,7 @@ function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
 async function processPendingWorkshopQr() {
   if (!state.qrEntryPending || state.qrEntryBusy || state.checkBusy) return false;
   if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady))) {
-    if (!activeSessionFor(state.currentUserId)) preflightQrLocation();
+    if (currentUser() && !activeSessionFor(state.currentUserId)) preflightQrLocation();
     return false;
   }
   // Profil seçimi/girişi tamamlanmadan QR isteğini tüketme; kullanıcı hazır olduğunda
@@ -684,11 +684,11 @@ async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının 
     for (const session of sessions) {
       const startedAt = sessionStartMs(session);
       if (!Number.isFinite(startedAt)) { session.endedAt = endedAt; continue; }
-      const elapsed = Math.max(0, endedAt - startedAt);
+      const elapsed = Math.max(1000, endedAt - startedAt);
       if (isMemberSummary(session)) {
         session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
         session.dailyTotals = { ...(session.dailyTotals || {}) };
-        addElapsedByLocalDay(session.dailyTotals, startedAt, endedAt);
+        addElapsedByLocalDay(session.dailyTotals, startedAt, Math.max(endedAt, startedAt + elapsed));
       }
       session.endedAt = Math.max(endedAt, startedAt);
     }
