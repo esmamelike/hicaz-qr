@@ -1092,10 +1092,25 @@ function captureWorkshopQrRequest() {
     const url = new URL(window.location.href);
     const accepted = new Set(["workshopqr", "qr", "code", "atolye"]);
     matchedKeys = [...new Set([...url.searchParams.keys()].filter((key) => accepted.has(key.toLowerCase())))];
-    if (!matchedKeys.length) return false;
-    matchedKeys.forEach((key) => url.searchParams.delete(key));
-    try { window.history.replaceState({}, "", url); }
-    catch (error) { console.warn("QR parametresi adres çubuğundan temizlenemedi:", error); }
+    if (matchedKeys.length) {
+      matchedKeys.forEach((key) => url.searchParams.delete(key));
+      try { window.history.replaceState({}, "", url); }
+      catch (error) { console.warn("QR parametresi adres çubuğundan temizlenemedi:", error); }
+      return true;
+    }
+
+    // Parametresiz, başka bir siteden gelen tarama bağlantısını bir kez işle.
+    // Reload/back-forward sırasında aynı dış referrer yeniden tetiklemesin.
+    const referrer = document.referrer ? new URL(document.referrer) : null;
+    if (!referrer || referrer.origin === window.location.origin) return false;
+    const navigationType = performance.getEntriesByType("navigation")[0]?.type || "navigate";
+    const markerKey = "hicazQrExternalProcessed:" + window.location.origin + window.location.pathname;
+    let alreadyProcessed = false;
+    try { alreadyProcessed = sessionStorage.getItem(markerKey) === "1"; }
+    catch (error) { console.warn("QR tek-sefer işareti okunamadı:", error); }
+    if (navigationType === "reload" || (navigationType === "back_forward" && alreadyProcessed)) return false;
+    try { sessionStorage.setItem(markerKey, "1"); }
+    catch (error) { console.warn("QR tek-sefer işareti kaydedilemedi:", error); }
     return true;
   } catch (error) {
     console.error("QR bağlantısı okunamadı:", error);
