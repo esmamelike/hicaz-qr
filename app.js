@@ -95,7 +95,7 @@ function deduplicateSessions(sessions) {
   return result;
 }
 const sessionStartMs = (session) => { const date = asDate(session?.startedAt); return date instanceof Date ? date.getTime() : NaN; };
-const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
+const activeSessionsFor = (userId) => userId && (!state.firebaseReady || state.sessionResetReady) ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
 const activeSession = () => {
   const session = activeSessionFor(state.currentUserId);
@@ -105,9 +105,9 @@ const activeSession = () => {
 const asDate = (value) => { try { return value instanceof Date ? value : value?.toDate ? value.toDate() : new Date(value); } catch { return new Date(NaN); } };
 const formatTime = (value) => { const date = asDate(value); return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--"; };
 const durationMs = (session, now = Date.now()) => { const start = sessionStartMs(session); if (isMemberSummary(session)) { const saved = Math.max(0, Number(session.totalMs) || 0); return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start); } const end = session?.endedAt ? asDate(session.endedAt).getTime() : now; return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0; };
-const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
+const totalMs = (userId, now = Date.now()) => state.firebaseReady && !state.sessionResetReady ? 0 : state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
-const todayTotalMs = (userId, now = Date.now()) => { const today = new Date(now); today.setHours(0, 0, 0, 0); const todayStart = today.getTime(); const todayEnd = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime(); const todayKey = localDateKey(today); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : now; const overlapToday = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.min(end, todayEnd) - Math.max(start, todayStart)) : 0; if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt ? overlapToday : 0); return sum + overlapToday; }, 0); };
+const todayTotalMs = (userId, now = Date.now()) => { if (state.firebaseReady && !state.sessionResetReady) return 0; const today = new Date(now); today.setHours(0, 0, 0, 0); const todayStart = today.getTime(); const todayEnd = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime(); const todayKey = localDateKey(today); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : now; const overlapToday = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.min(end, todayEnd) - Math.max(start, todayStart)) : 0; if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt ? overlapToday : 0); return sum + overlapToday; }, 0); };
 const prettyDuration = (ms) => { const minutes = ms > 0 ? Math.max(1, Math.ceil(ms / 60000)) : 0; return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`; };
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
@@ -291,6 +291,9 @@ async function resetLegacySessionsOnce() {
     console.error("Eski oturumlar sıfırlanamadı:", error);
     state.sessionResetReady = false;
     toast("Eski hatalı oturumlar temizlenemedi; giriş-çıkış akışı devam ediyor. Bağlantıyı kontrol et.", true);
+    window.setTimeout(() => {
+      if (state.firebaseReady && !state.sessionResetReady) void resetLegacySessionsOnce();
+    }, 5000);
     return false;
   }).finally(() => { state.sessionResetPromise = null; });
   return state.sessionResetPromise;
@@ -353,16 +356,33 @@ async function connectFirebase() {
     await authSdk.signInAnonymously(state.auth);
     state.firebaseReady = true;
     setSync("", "Firestore'a bağlı");
-    await resetLegacySessionsOnce();
+    void resetLegacySessionsOnce().catch((error) => console.error("Oturum hazırlığı tamamlanamadı:", error));
     const { collection, query, onSnapshot, orderBy } = dbSdk;
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "users"), orderBy("name")), (snapshot) => {
       mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
       state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
     }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
-    onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
-      mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-      state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
-    }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
+    let sessionsListenerAttached = false;
+    const attachSessionsListener = () => {
+      if (sessionsListenerAttached || !state.sessionResetReady) return false;
+      sessionsListenerAttached = true;
+      onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
+        try {
+          mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+          state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
+        } catch (error) { console.error("Unable to render session snapshot:", error); }
+      }, (error) => { console.error("Firestore sessions unavailable:", error); setSync("error", "Firestore erişim hatası"); });
+      return true;
+    };
+    void resetLegacySessionsOnce().then((ready) => {
+      if (ready && attachSessionsListener()) return;
+      const retryAttach = () => {
+        if (!state.firebaseReady || sessionsListenerAttached) return;
+        if (attachSessionsListener()) return;
+        window.setTimeout(retryAttach, 1500);
+      };
+      window.setTimeout(retryAttach, 1500);
+    }).catch((error) => console.error("Session reset background task failed:", error));
     const locationRef = dbSdk.doc(state.db, "teams", TEAM_ID, "settings", "location");
     dbSdk.onSnapshot(locationRef, (snapshot) => {
       if (snapshot.exists()) state.location = snapshot.data();
@@ -702,7 +722,7 @@ async function startSessionFromQr() {
   if (!user) { openAuth("login"); toast("Önce hesabına giriş yap.", true); return false; }
   if (state.checkBusy) return false;
   if (!state.firebaseReady || !state.db) { toast("Firestore bağlantısı kurulmadan oturum başlatılamadı. Bağlantı gelince sayfayı yenile.", true); return false; }
-  if (!state.sessionResetReady && !(await resetLegacySessionsOnce())) return false;
+  if (!state.sessionResetReady) return false;
   if (!state.locationReady) { toast("Atölye konumu yükleniyor; birazdan yeniden dene.", true); return false; }
   if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) { toast("Atölye koordinatı ayarlı değil. Kurucu atölye konumunu kaydetmeli.", true); return false; }
   state.checkBusy = true;
@@ -768,21 +788,25 @@ async function startSessionFromQr() {
 }
 
 async function processPendingWorkshopQr() {
-  if (!state.qrEntryPending || !currentUser() || !state.firebaseReady || !state.locationReady) return;
-  if (!state.sessionResetReady && !(await resetLegacySessionsOnce())) return;
+  if (!state.qrEntryPending || !currentUser() || !state.firebaseReady || !state.sessionResetReady || !state.locationReady) return;
   if (!state.qrEntryPending) return;
   state.qrEntryPending = false;
-  const cleanUrl = new URL(window.location.href);
-  if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
-    cleanUrl.searchParams.delete("workshopQR");
-    window.history.replaceState({}, "", cleanUrl);
+  try {
+    const cleanUrl = new URL(window.location.href);
+    if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
+      cleanUrl.searchParams.delete("workshopQR");
+      window.history.replaceState({}, "", cleanUrl);
+    }
+    const existingActive = activeSessionFor(state.currentUserId);
+    if (existingActive && isMemberSummary(existingActive)) {
+      await checkActiveLocation();
+      return;
+    }
+    await startSessionFromQr();
+  } catch (error) {
+    console.error("QR oturum akışı tamamlanamadı:", error);
+    toast("QR oturumu başlatılamadı; pano kullanılmaya devam edebilir.", true);
   }
-  const existingActive = activeSessionFor(state.currentUserId);
-  if (existingActive && isMemberSummary(existingActive)) {
-    await checkActiveLocation();
-    return;
-  }
-  await startSessionFromQr();
 }
 
 async function checkActiveLocation() {
@@ -1129,7 +1153,7 @@ function render() {
   if (isCheckedIn) {
     activeCard.classList.add("is-active"); $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE"; $("statusTitle").textContent = "Atölyedesin, kolay gelsin!"; $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Çıkış konumunla otomatik yapılacak`; $("timer").textContent = prettyDuration(durationMs(session, now)); $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
   } else {
-    activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = user ? "Atölye QR kodunu okutarak ve konumunu doğrulayarak oturum başlat." : "Atölye QR oturumu için önce hesabına giriş yap."; $("timer").textContent = "0 gün 0 saat 0 dakika"; $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = user ? "QR doğrulaması bekleniyor" : "Hesap girişi bekleniyor";
+    activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = state.qrEntryPending ? "QR bağlantısı konumunu arka planda doğrular; bu sırada panoyu kullanabilirsin." : user ? "Atölye QR bağlantısıyla konumunu doğrulayıp oturum başlatabilirsin." : "Atölye QR oturumu için önce hesabına giriş yap."; $("timer").textContent = "0 gün 0 saat 0 dakika"; $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = state.qrEntryPending ? "QR konum kontrolü arka planda" : user ? "Atölye QR bağlantısı bekleniyor" : "Hesap girişi bekleniyor";
   }
   const total = user ? totalMs(user.id, now) : 0; $("totalTime").textContent = prettyDuration(total);
   const todays = user ? todayTotalMs(user.id, now) : 0; $("todayTime").textContent = prettyDuration(todays);
@@ -1164,7 +1188,7 @@ function boot() {
     saveLocal();
   }
   setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
-  state.qrEntryPending = true;
+  state.qrEntryPending = new URLSearchParams(window.location.search).get("workshopQR") === WORKSHOP_QR_TOKEN;
   $("authForm").addEventListener("submit", handleAuth); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
