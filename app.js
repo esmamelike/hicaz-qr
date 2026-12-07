@@ -17,6 +17,8 @@ const firebaseConfig = {
 // Konum kontrolü etkin; atölye koordinatını sayfadaki konum düğmesiyle ayarlayın.
 const MAX_MESAFE_METRE = 100;
 const KONUM_KONTROLU_AKTIF = true;
+const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
+const LOCATION_CHECK_INTERVAL_MS = 30000;
 
 const STORAGE_KEY = "hicazAtolye_v1";
 const DEVICE_ID_KEY = "hicazAtolye_deviceId";
@@ -25,6 +27,14 @@ const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
 const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
 state.managerUsers = [];
+state.qrEntryPending = false;
+state.qrEntryBusy = false;
+state.locationReady = false;
+state.locationCheckBusy = false;
+state.outsideLocationSamples = 0;
+state.lastLocationCheckAt = 0;
+state.lastLocationErrorAt = 0;
+state.locationMonitorHandle = null;
 state.managerRefreshPromise = null;
 state.managerRefreshError = "";
 state.managerLastRefresh = 0;
@@ -242,18 +252,41 @@ async function connectFirebase() {
     setSync("", "Firestore'a bağlı");
     const { collection, query, onSnapshot, orderBy } = dbSdk;
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "users"), orderBy("name")), (snapshot) => {
-      mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-      state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
-    }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
+      try {
+        mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+        state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
+      } catch (error) { console.error("Firestore user snapshot failed:", error); }
+    }, (error) => {
+      console.error(error); setSync("error", "Firestore erişim hatası");
+    });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
-      mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-      state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
-    }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
+      try {
+        mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+        state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
+        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+      } catch (error) { console.error("Firestore session snapshot failed:", error); }
+    }, (error) => {
+      console.error(error); state.sessionsSnapshotReady = true; setSync("error", "Firestore erişim hatası");
+      void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+    });
     const locationRef = dbSdk.doc(state.db, "teams", TEAM_ID, "settings", "location");
     dbSdk.onSnapshot(locationRef, (snapshot) => {
-      if (snapshot.exists()) { state.location = snapshot.data(); saveLocal(); render(); }
-      else if (state.location) saveLocation(state.location, false);
-    }, (error) => console.error("Konum ayarı okunamadı", error));
+      try {
+        if (snapshot.exists()) { state.location = snapshot.data(); saveLocal(); render(); }
+        else if (state.location) saveLocation(state.location, false);
+        state.locationReady = true;
+        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+        void checkActiveWorkshopLocation().catch((failure) => console.error("Location check failed:", failure));
+      } catch (failure) {
+        console.error("Workshop location listener failed:", failure);
+        state.locationReady = true;
+        void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
+      }
+    }, (error) => {
+      console.error("Konum ayarı okunamadı", error);
+      state.locationReady = true;
+      if (state.qrEntryPending) void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+    });
   } catch (error) { console.warn("Firebase bağlantısı yok; yerel kayıt kullanılacak.", error); state.firebaseReady = false; setSync("offline", "Cihazda kayıtlı"); }
 }
 function reconcileCurrentUser() {
@@ -336,7 +369,8 @@ async function cleanupZeroDurationRecords() {
   */
 }
 function saveLocation(location, notify = true) {
-  state.location = location; saveLocal(); render();
+  state.location = location; state.locationReady = true; saveLocal(); render();
+  if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
   if (!state.firebaseReady) { if (notify) toast("Atölye konumu bu cihazda kaydedildi."); return Promise.resolve(); }
   const { doc, setDoc } = state.firestore;
   return setDoc(doc(state.db, "teams", TEAM_ID, "settings", "location"), location, { merge: true }).then(() => { if (notify) toast("Atölye konumu Firestore'a kaydedildi."); }).catch((error) => { console.error("Konum ayarı kaydedilemedi", error); setSync("error", "Konum eşitlenemedi"); if (notify) toast("Konum bu cihazda kaydedildi; Firestore eşitlemesi başarısız oldu.", true); });
@@ -393,6 +427,8 @@ function useExistingUser(user) {
   if (index < 0) state.users.push(user); else state.users[index] = user;
   state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || user.id; state.activeSessionId = activeSessionFor(user.id)?.id || null; saveLocal();
   toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render();
+  void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
+  void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
 }
 async function resetPin() {
   const name = cleanDisplayName($("resetName").value); const nameKey = normalizeName(name); const department = $("resetDepartment").value; const newPin = $("resetPin").value.trim();
@@ -461,6 +497,8 @@ async function handleAuth(event) {
       state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; const session = activeSessionFor(user.id); state.activeSessionId = session?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
     }
     $("authModal").hidden = true; $("authForm").reset(); render();
+    void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
+    void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
   } catch (error) {
     console.error(error);
     errorEl.textContent = state.authMode === "register"
@@ -495,6 +533,146 @@ function checkLocation() {
     if (distance > MAX_MESAFE_METRE) { toast(`Atölye konumunda değilsiniz (${Math.round(distance)} m). Giriş engellendi.`, true); resolve(false); }
     else resolve(true);
   }, () => { toast("Konum alınamadı. Konum iznini kontrol et.", true); resolve(false); }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }));
+}
+function getDevicePosition() {
+  return new Promise((resolve, reject) => {
+    try {
+      if (!navigator.geolocation) { reject(new Error("Bu cihaz konum bilgisini desteklemiyor.")); return; }
+      navigator.geolocation.getCurrentPosition(resolve, (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")), { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 });
+    } catch (error) { reject(error); }
+  });
+}
+function workshopDistance(position) {
+  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return Infinity;
+  return distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
+}
+function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
+  let cursor = startedAt;
+  while (cursor < endedAt) {
+    const date = new Date(cursor);
+    const nextDay = new Date(date);
+    nextDay.setHours(24, 0, 0, 0);
+    const segmentEnd = Math.min(endedAt, nextDay.getTime());
+    const key = localDateKey(date);
+    dailyTotals[key] = Math.max(0, Number(dailyTotals[key]) || 0) + Math.max(0, segmentEnd - cursor);
+    cursor = segmentEnd;
+  }
+}
+async function processPendingWorkshopQr() {
+  if (!state.qrEntryPending || state.qrEntryBusy || state.checkBusy || !currentUser() || !state.locationReady) return false;
+  if (state.firebaseReady && !state.sessionsSnapshotReady) return false;
+  if (state.firebaseReady && !state.sessionsSnapshotReady) return false;
+  state.qrEntryBusy = true;
+  try {
+    if (!KONUM_KONTROLU_AKTIF) return false;
+    if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
+      toast("Atölye konumu henüz ayarlanmamış. Konum ayarlandıktan sonra QR bağlantısını yeniden aç.", true);
+      return false;
+    }
+    const user = currentUser();
+    const position = await getDevicePosition();
+    const distance = workshopDistance(position);
+    const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
+    const existing = activeSessionFor(user.id);
+    if (distance - accuracy > MAX_MESAFE_METRE) {
+      state.lastLocationCheckAt = Date.now();
+      state.outsideLocationSamples += 1;
+      if (existing && state.outsideLocationSamples >= 2) await closeSessionAfterLeavingWorkshop();
+      toast(`Atölye konumunda değilsiniz (yaklaşık ${Math.round(distance)} m). Oturum açılmadı.`, true);
+      return false;
+    }
+    if (existing) {
+      state.activeSessionId = existing.id;
+      state.outsideLocationSamples = 0;
+      state.lastLocationCheckAt = Date.now();
+      saveLocal(); render();
+      return true;
+    }
+    state.checkBusy = true;
+    const sessionId = memberSessionId(user.id);
+    let session = state.sessions.find((item) => item.id === sessionId);
+    const startedAt = Date.now();
+    if (!session) {
+      session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {}, startedAt, startTime: startedAt, endedAt: null };
+      state.sessions.unshift(session);
+    } else {
+      session.startedAt = startedAt; session.startTime = startedAt; session.endedAt = null;
+      session.recordType = "member-summary"; session.totalMs = Math.max(0, Number(session.totalMs) || 0); session.dailyTotals = session.dailyTotals || {};
+    }
+    state.activeSessionId = session.id;
+    state.outsideLocationSamples = 0;
+    state.lastLocationCheckAt = Date.now();
+    saveLocal(); render();
+    const saved = await saveSession(session);
+    toast(saved === false ? "Oturum başladı; Firestore eşitlemesi bağlantı gelince denenecek." : "Konum doğrulandı; atölye oturumun başladı.", saved === false);
+    return true;
+  } catch (error) {
+    console.error("QR konum doğrulaması tamamlanamadı:", error);
+    toast(error?.message || "Konum doğrulanamadı. QR bağlantısını yeniden deneyebilirsin.", true);
+    return false;
+  } finally {
+    state.checkBusy = false;
+    state.qrEntryPending = false;
+    state.qrEntryBusy = false;
+    try {
+      const cleanUrl = new URL(window.location.href);
+      if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
+        cleanUrl.searchParams.delete("workshopQR");
+        window.history.replaceState({}, "", cleanUrl);
+      }
+    } catch (error) { console.warn("QR adresi temizlenemedi:", error); }
+    render();
+  }
+}
+async function closeSessionAfterLeavingWorkshop() {
+  const user = currentUser();
+  if (!user || state.checkBusy) return;
+  const sessions = activeSessionsFor(user.id);
+  if (!sessions.length) return;
+  state.checkBusy = true;
+  try {
+    const endedAt = Date.now();
+    for (const session of sessions) {
+      const startedAt = sessionStartMs(session);
+      if (!Number.isFinite(startedAt)) { session.endedAt = endedAt; continue; }
+      const elapsed = Math.max(0, endedAt - startedAt);
+      if (isMemberSummary(session)) {
+        session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
+        session.dailyTotals = { ...(session.dailyTotals || {}) };
+        addElapsedByLocalDay(session.dailyTotals, startedAt, endedAt);
+      }
+      session.endedAt = Math.max(endedAt, startedAt);
+    }
+    state.activeSessionId = null;
+    state.outsideLocationSamples = 0;
+    saveLocal(); render();
+    const results = await Promise.all(sessions.map((session) => saveSession(session)));
+    toast(results.some((result) => result === false) ? "Oturum kapandı; süre cihazda korundu ve Firestore eşitlemesi denenecek." : "Atölye sınırının dışında olduğun doğrulandı; oturum süren kaydedildi.", results.some((result) => result === false));
+  } catch (error) {
+    console.error("Konumla oturum kapatma başarısız:", error);
+    toast("Oturum kapatılırken sorun oluştu; konum yeniden kontrol edilecek.", true);
+  } finally { state.checkBusy = false; render(); }
+}
+async function checkActiveWorkshopLocation() {
+  if (!KONUM_KONTROLU_AKTIF || state.locationCheckBusy || !currentUser()) return;
+  const session = activeSession();
+  if (!session) return;
+  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return;
+  if (Date.now() - state.lastLocationCheckAt < 10000) return;
+  state.locationCheckBusy = true;
+  try {
+    const position = await getDevicePosition();
+    const distance = workshopDistance(position);
+    const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
+    state.lastLocationCheckAt = Date.now();
+    state.outsideLocationSamples = distance - accuracy > MAX_MESAFE_METRE ? state.outsideLocationSamples + 1 : 0;
+    if (state.outsideLocationSamples >= 2 && activeSessionFor(state.currentUserId)) await closeSessionAfterLeavingWorkshop();
+  } catch (error) {
+    if (Date.now() - state.lastLocationErrorAt > 60000) {
+      state.lastLocationErrorAt = Date.now();
+      toast(`${error?.message || "Konum alınamadı."} Oturum açık kalacak; konum yeniden denenecek.`, true);
+    }
+  } finally { state.locationCheckBusy = false; }
 }
 function signOut() {
   state.currentUserId = null; state.activeSessionId = null; saveLocal(); render();
@@ -850,7 +1028,10 @@ function setRankingView(view) {
   $("peopleRankTab").classList.toggle("active", people); $("peopleRankTab").setAttribute("aria-selected", String(people));
 }
 function boot() {
-  readLocal(); setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+  readLocal();
+  state.qrEntryPending = new URLSearchParams(window.location.search).get("workshopQR") === WORKSHOP_QR_TOKEN;
+  state.locationReady = Boolean(state.location);
+  setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
   $("authForm").addEventListener("submit", handleAuth); $("checkButton").addEventListener("click", toggleCheck); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
@@ -874,7 +1055,13 @@ function boot() {
   $("pin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("resetPin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date()); render(); state.timerHandle = setInterval(render, 1000);
+  const safeLocationCheck = () => { void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error)); };
+  state.locationMonitorHandle = setInterval(safeLocationCheck, LOCATION_CHECK_INTERVAL_MS);
+  document.addEventListener("visibilitychange", () => { try { if (document.visibilityState === "visible") safeLocationCheck(); } catch (error) { console.error("Görünürlük konum kontrolü başlatılamadı:", error); } });
+  window.addEventListener("focus", () => { try { safeLocationCheck(); } catch (error) { console.error("Odak konum kontrolü başlatılamadı:", error); } });
   const cached = currentUser(); if (!cached) openAuth(state.users.length ? "login" : "register"); else { $("authModal").hidden = true; }
+  if (cached) { void processPendingWorkshopQr().catch((error) => console.error("QR oturumu başlatılamadı:", error)); safeLocationCheck(); }
   connectFirebase();
 }
-boot();
+try { boot(); }
+catch (error) { console.error("App startup failed:", error); }
