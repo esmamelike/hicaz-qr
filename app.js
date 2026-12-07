@@ -29,6 +29,7 @@ const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, 
 state.managerUsers = [];
 state.qrEntryPending = false;
 state.qrEntryBusy = false;
+state.qrRetryHandle = null;
 state.qrResultMessage = "";
 state.qrPositionPromise = null;
 state.firebaseConnecting = true;
@@ -446,7 +447,7 @@ function useExistingUser(user) {
   if (index < 0) state.users.push(user); else state.users[index] = user;
   state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || user.id; state.activeSessionId = activeSessionFor(user.id)?.id || null; saveLocal();
   toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render();
-  void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
+  void toggleQRSession().catch((error) => console.error("QR session start failed:", error));
   void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
 }
 async function resetPin() {
@@ -516,7 +517,7 @@ async function handleAuth(event) {
       state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; const session = activeSessionFor(user.id); state.activeSessionId = session?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
     }
     $("authModal").hidden = true; $("authForm").reset(); render();
-    void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
+    void toggleQRSession().catch((error) => console.error("QR session start failed:", error));
     void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
   } catch (error) {
     console.error(error);
@@ -613,8 +614,17 @@ function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
     cursor = segmentEnd;
   }
 }
-async function processPendingWorkshopQr() {
-  if (!state.qrEntryPending || state.qrEntryBusy || state.checkBusy) return false;
+async function toggleQRSession() {
+  if (!state.qrEntryPending || state.qrEntryBusy) return false;
+  if (state.checkBusy) {
+    if (!state.qrRetryHandle) {
+      state.qrRetryHandle = setTimeout(() => {
+        state.qrRetryHandle = null;
+        void toggleQRSession().catch((error) => console.error("QR oturum yeniden denemesi başarısız:", error));
+      }, 150);
+    }
+    return false;
+  }
   if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady))) {
     if (currentUser() && !activeSessionFor(state.currentUserId)) preflightQrLocation();
     return false;
@@ -677,6 +687,7 @@ async function processPendingWorkshopQr() {
     render();
   }
 }
+function processPendingWorkshopQr() { return toggleQRSession(); }
 async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının dışında olduğun doğrulandı; oturum süren kaydedildi.") {
   const user = currentUser();
   if (!user || state.checkBusy) return;
@@ -1092,10 +1103,18 @@ function captureWorkshopQrRequest() {
     const url = new URL(window.location.href);
     const accepted = new Set(["workshopqr", "qr", "code", "atolye"]);
     matchedKeys = [...new Set([...url.searchParams.keys()].filter((key) => accepted.has(key.toLowerCase())))];
+    const navigationType = performance.getEntriesByType("navigation")[0]?.type || "navigate";
+    const markerKey = "hicazQrProcessed:" + window.location.origin + window.location.pathname;
+    let alreadyProcessed = false;
+    try { alreadyProcessed = sessionStorage.getItem(markerKey) === "1"; }
+    catch (error) { console.warn("QR tek-sefer işareti okunamadı:", error); }
     if (matchedKeys.length) {
       matchedKeys.forEach((key) => url.searchParams.delete(key));
       try { window.history.replaceState({}, "", url); }
       catch (error) { console.warn("QR parametresi adres çubuğundan temizlenemedi:", error); }
+      if (navigationType === "reload" && alreadyProcessed) return false;
+      try { sessionStorage.setItem(markerKey, "1"); }
+      catch (error) { console.warn("QR tek-sefer işareti kaydedilemedi:", error); }
       return true;
     }
 
@@ -1103,11 +1122,6 @@ function captureWorkshopQrRequest() {
     // Reload/back-forward sırasında aynı dış referrer yeniden tetiklemesin.
     const referrer = document.referrer ? new URL(document.referrer) : null;
     if (!referrer || referrer.origin === window.location.origin) return false;
-    const navigationType = performance.getEntriesByType("navigation")[0]?.type || "navigate";
-    const markerKey = "hicazQrExternalProcessed:" + window.location.origin + window.location.pathname;
-    let alreadyProcessed = false;
-    try { alreadyProcessed = sessionStorage.getItem(markerKey) === "1"; }
-    catch (error) { console.warn("QR tek-sefer işareti okunamadı:", error); }
     if (navigationType === "reload" || (navigationType === "back_forward" && alreadyProcessed)) return false;
     try { sessionStorage.setItem(markerKey, "1"); }
     catch (error) { console.warn("QR tek-sefer işareti kaydedilemedi:", error); }
@@ -1156,7 +1170,7 @@ function boot() {
     toast("QR hazır. Hesabını profilden seçip giriş yaptığında konum kontrolü devam eder.");
   } else if (!cached) openAuth(state.users.length ? "login" : "register");
   else { $("authModal").hidden = true; }
-  if (cached) { void processPendingWorkshopQr().catch((error) => console.error("QR oturumu başlatılamadı:", error)); safeLocationCheck(); }
+  if (cached) { void toggleQRSession().catch((error) => console.error("QR oturumu başlatılamadı:", error)); safeLocationCheck(); }
   connectFirebase();
 }
 try { boot(); }
