@@ -1237,3 +1237,4 @@ function boot() {
 try { boot(); }
 catch (error) { console.error("App startup failed:", error); }
 
+
