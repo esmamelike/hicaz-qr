@@ -1,1 +1,1 @@
-﻿Set-Content -Path .\app.js -Value (Get-Clipboard -Raw) -Encoding utf8
+﻿Get-Clipboard -Raw | Set-Content .\app.js -Encoding utf8 ; git add . ; git commit -m "fix" ; git push
