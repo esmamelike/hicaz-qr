@@ -106,8 +106,8 @@ function deduplicateSessions(sessions) {
   }
   return result;
 }
-const sessionStartMs = (session) => { const date = asDate(session?.startedAt); return date instanceof Date ? date.getTime() : NaN; };
-const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
+const sessionStartMs = (session) => { const date = asDate(session?.sessionStartTime ?? session?.startedAt ?? session?.startTime); return date instanceof Date ? date.getTime() : NaN; };
+const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && item.activeSession !== false && item.isInside !== false && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
 const activeSession = () => {
   const session = activeSessionFor(state.currentUserId);
@@ -119,7 +119,15 @@ const formatTime = (value) => { const date = asDate(value); return Number.isFini
 const durationMs = (session, now = Date.now()) => { const start = sessionStartMs(session); if (isMemberSummary(session)) { const saved = Math.max(0, Number(session.totalMs) || 0); return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start); } const end = session?.endedAt ? asDate(session.endedAt).getTime() : now; return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0; };
 const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
-const todayTotalMs = (userId, now = Date.now()) => { const todayKey = localDateKey(new Date(now)); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt && localDateKey(session.startedAt) === todayKey ? Math.max(0, now - sessionStartMs(session)) : 0); return localDateKey(session.startedAt) === todayKey ? sum + durationMs(session, now) : sum; }, 0); };
+const dayStartMs = (now = Date.now()) => { const date = new Date(now); date.setHours(0, 0, 0, 0); return date.getTime(); };
+const activeSessionTodayMs = (session, now = Date.now()) => { const start = sessionStartMs(session); return Number.isFinite(start) && !session?.endedAt ? Math.max(0, now - Math.max(start, dayStartMs(now))) : 0; };
+const todayTotalMs = (userId, now = Date.now()) => {
+  const todayKey = localDateKey(new Date(now));
+  return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => {
+    if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + activeSessionTodayMs(session, now);
+    return localDateKey(session.startedAt) === todayKey ? sum + durationMs(session, now) : sum;
+  }, 0);
+};
 const prettyDuration = (ms) => { const minutes = ms > 0 ? Math.max(1, Math.ceil(ms / 60000)) : 0; return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`; };
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
@@ -150,6 +158,19 @@ function readLocal() {
       localStorage.setItem(DEVICE_ID_KEY, state.deviceId);
     }
     state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null;
+    const savedActive = saved.activeSession && typeof saved.activeSession === "object" ? saved.activeSession : null;
+    const savedActiveUserId = savedActive?.userId || (saved.isInside ? state.currentUserId || state.deviceOwnerId : null);
+    const savedActiveStart = asDate(saved.sessionStartTime ?? savedActive?.sessionStartTime ?? savedActive?.startedAt ?? savedActive?.startTime).getTime();
+    if ((saved.isInside || savedActive?.isInside || savedActive?.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
+      !state.sessions.some((session) => session.userId === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
+      state.sessions.push({
+        ...savedActive, id: savedActive.id || memberSessionId(savedActiveUserId), userId: savedActiveUserId,
+        startedAt: savedActiveStart, startTime: savedActiveStart, sessionStartTime: savedActiveStart,
+        sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(new Date(savedActiveStart)),
+        recordType: "member-summary", totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
+        dailyTotals: savedActive.dailyTotals || {}, endedAt: null, activeSession: true, isInside: true
+      });
+    }
     const owner = state.users.find((user) => user.id === state.deviceOwnerId);
     if (owner && !owner.deviceId) owner.deviceId = state.deviceId;
     canonicalizeProfiles();
@@ -160,7 +181,36 @@ function readLocal() {
   }
 }
 function saveLocal() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases })); }
+  try {
+    state.sessions.forEach((session) => {
+      const startedAt = sessionStartMs(session);
+      const isActive = !session.endedAt && Number.isFinite(startedAt);
+      session.activeSession = isActive;
+      session.isInside = isActive;
+      session.sessionStartTime = isActive ? startedAt : null;
+      session.sessionDate = session.sessionDate || (Number.isFinite(startedAt) ? localDateKey(new Date(startedAt)) : "");
+    });
+    const activeUserId = state.currentUserId || state.deviceOwnerId;
+    const active = activeSessionFor(activeUserId);
+    const startTime = active ? sessionStartMs(active) : null;
+    state.activeSessionId = active?.id || null;
+    const activeSnapshot = active ? {
+      id: active.id, userId: active.userId, recordType: active.recordType || "member-summary",
+      startedAt: startTime, startTime, sessionStartTime: startTime,
+      sessionDate: localDateKey(new Date(startTime)), totalMs: Math.max(0, Number(active.totalMs) || 0),
+      dailyTotals: active.dailyTotals || {}, activeSession: true, isInside: true, endedAt: null
+    } : null;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null,
+      rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId,
+      activeSession: activeSnapshot, isInside: Boolean(active), sessionStartTime: startTime,
+      sessionDate: active ? localDateKey(new Date(startTime)) : "",
+      location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds],
+      deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds],
+      pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes],
+      pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases
+    }));
+  }
   catch (error) { console.warn("Yerel kayıt yapılamadı; Firestore bağlantısı kullanılacak.", error); }
 }
 function mergeRemoteUsers(remoteUsers) {
