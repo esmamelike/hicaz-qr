@@ -17,16 +17,13 @@ const firebaseConfig = {
 // Konum kontrolü etkin; atölye koordinatını sayfadaki konum düğmesiyle ayarlayın.
 const MAX_MESAFE_METRE = 100;
 const KONUM_KONTROLU_AKTIF = true;
-const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
-const SESSION_RESET_VERSION = "qr-location-session-reset-v2";
-const LOCATION_CHECK_INTERVAL_MS = 30000;
 
 const STORAGE_KEY = "hicazAtolye_v1";
 const DEVICE_ID_KEY = "hicazAtolye_deviceId";
 const TEAM_ID = "hicaz-hyperloop";
 const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
-const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, locationReady: false, lastLocationCheckAt: 0, outsideLocationSamples: 0, lastLocationErrorAt: 0, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, sessionResetReady: false, sessionResetVersion: null, sessionResetPromise: null, cleanupPromise: null, checkBusy: false, locationCheckBusy: false, qrEntryPending: false, timerHandle: null, locationMonitorHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
+const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
 state.managerUsers = [];
 state.managerRefreshPromise = null;
 state.managerRefreshError = "";
@@ -95,7 +92,7 @@ function deduplicateSessions(sessions) {
   return result;
 }
 const sessionStartMs = (session) => { const date = asDate(session?.startedAt); return date instanceof Date ? date.getTime() : NaN; };
-const activeSessionsFor = (userId) => userId && (!state.firebaseReady || state.sessionResetReady) ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
+const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
 const activeSession = () => {
   const session = activeSessionFor(state.currentUserId);
@@ -105,10 +102,10 @@ const activeSession = () => {
 const asDate = (value) => { try { return value instanceof Date ? value : value?.toDate ? value.toDate() : new Date(value); } catch { return new Date(NaN); } };
 const formatTime = (value) => { const date = asDate(value); return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--"; };
 const durationMs = (session, now = Date.now()) => { const start = sessionStartMs(session); if (isMemberSummary(session)) { const saved = Math.max(0, Number(session.totalMs) || 0); return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start); } const end = session?.endedAt ? asDate(session.endedAt).getTime() : now; return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0; };
-const totalMs = (userId, now = Date.now()) => state.firebaseReady && !state.sessionResetReady ? 0 : state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
+const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
-const todayTotalMs = (userId, now = Date.now()) => { if (state.firebaseReady && !state.sessionResetReady) return 0; const today = new Date(now); today.setHours(0, 0, 0, 0); const todayStart = today.getTime(); const todayEnd = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1).getTime(); const todayKey = localDateKey(today); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : now; const overlapToday = Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.min(end, todayEnd) - Math.max(start, todayStart)) : 0; if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt ? overlapToday : 0); return sum + overlapToday; }, 0); };
-const prettyDuration = (ms) => { const minutes = ms > 0 ? Math.max(1, Math.ceil(ms / 60000)) : 0; return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`; };
+const todayTotalMs = (userId, now = Date.now()) => { const todayKey = localDateKey(new Date(now)); return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => { if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + (!session.endedAt && localDateKey(session.startedAt) === todayKey ? Math.max(0, now - sessionStartMs(session)) : 0); return localDateKey(session.startedAt) === todayKey ? sum + durationMs(session, now) : sum; }, 0); };
+const prettyDuration = (ms) => { const seconds = ms > 0 ? Math.max(1, Math.ceil(ms / 1000)) : 0; return `${Math.floor(seconds / 3600)} sa ${Math.floor(seconds / 60) % 60} dk ${seconds % 60} sn`; };
 const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
 function readLocal() {
@@ -132,7 +129,6 @@ function readLocal() {
     PRESERVED_PROFILE_IDS.forEach((id) => { state.deletedUserIds.delete(id); state.pendingUserDeletes.delete(id); });
     state.activeSessionId = saved.activeSessionId || null;
     state.location = saved.location || null;
-    state.sessionResetVersion = saved.sessionResetVersion || null;
     state.deviceId = localStorage.getItem(DEVICE_ID_KEY);
     if (!state.deviceId) {
       state.deviceId = crypto.randomUUID ? crypto.randomUUID() : `d-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -149,7 +145,7 @@ function readLocal() {
   }
 }
 function saveLocal() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, sessionResetVersion: state.sessionResetVersion, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases })); }
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null, rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId, location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds], deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds], pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes], pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases })); }
   catch (error) { console.warn("Yerel kayıt yapılamadı; Firestore bağlantısı kullanılacak.", error); }
 }
 function mergeRemoteUsers(remoteUsers) {
@@ -229,131 +225,6 @@ function enqueueWrite(operation) {
 function setSync(kind, text) { const el = $("syncStatus"); el.className = `cloud-status ${kind || ""}`; el.lastElementChild.textContent = text; }
 function toast(message, error = false) { const el = $("toast"); el.textContent = message; el.className = `toast show${error ? " error" : ""}`; clearTimeout(state.toastHandle); state.toastHandle = setTimeout(() => { el.className = "toast"; }, 2800); }
 
-async function resetLegacySessionsOnce() {
-  if (!state.firebaseReady || !state.db) return false;
-  if (state.sessionResetReady) return true;
-  if (state.sessionResetPromise) return state.sessionResetPromise;
-  // Keep existing Firestore and local history intact. This readiness gate must never
-  // perform the old global session deletion or reset member totals.
-  state.sessionResetPromise = Promise.resolve().then(() => {
-    state.sessionResetVersion = SESSION_RESET_VERSION;
-    state.sessionResetReady = true;
-    saveLocal();
-    render();
-    void processPendingWorkshopQr();
-    return true;
-  }).finally(() => { state.sessionResetPromise = null; });
-  return state.sessionResetPromise;
-
-  /* Legacy destructive migration retained below for reference only; unreachable. */
-  let markerRef = null;
-  let ownsReset = false;
-  state.sessionResetPromise = (async () => {
-    const { collection, deleteDoc, doc, getDocsFromServer, runTransaction, serverTimestamp, setDoc } = state.firestore;
-    markerRef = doc(state.db, "teams", TEAM_ID, "settings", "session-reset-v2");
-    const claim = await runTransaction(state.db, async (transaction) => {
-      const snapshot = await transaction.get(markerRef);
-      const marker = snapshot.exists() ? snapshot.data() : null;
-      if (marker?.status === "complete" && marker.version === SESSION_RESET_VERSION) return { status: "complete", resetAt: Number(marker.resetAt) || Date.now() };
-      if (marker?.status === "running" && Date.now() - (Number(marker.startedAtMs) || 0) < 120000) return { status: "waiting" };
-      transaction.set(markerRef, { version: SESSION_RESET_VERSION, status: "running", owner: state.deviceId || "browser", startedAtMs: Date.now() }, { merge: true });
-      return { status: "claimed" };
-    });
-
-    if (claim.status === "waiting") {
-      window.setTimeout(() => { if (state.firebaseReady && !state.sessionResetReady) void resetLegacySessionsOnce(); }, 1500);
-      return false;
-    }
-    if (claim.status === "claimed") {
-      ownsReset = true;
-      const usersRef = collection(state.db, "teams", TEAM_ID, "users");
-      const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
-      const [usersSnapshot, sessionsSnapshot] = await Promise.all([getDocsFromServer(usersRef), getDocsFromServer(sessionsRef)]);
-      for (let index = 0; index < sessionsSnapshot.docs.length; index += 100) {
-        await Promise.all(sessionsSnapshot.docs.slice(index, index + 100).map((session) => deleteDoc(doc(sessionsRef, session.id))));
-      }
-      // Keep every profile, including Esma and Ömer; only reset stored totals.
-      for (let index = 0; index < usersSnapshot.docs.length; index += 100) {
-        await Promise.all(usersSnapshot.docs.slice(index, index + 100).map((profile) => setDoc(doc(usersRef, profile.id), { totalMs: 0, dailyTotals: {} }, { merge: true })));
-      }
-      const resetAt = Date.now();
-      await runTransaction(state.db, async (transaction) => {
-        const snapshot = await transaction.get(markerRef);
-        const marker = snapshot.exists() ? snapshot.data() : null;
-        if (marker?.owner === (state.deviceId || "browser")) transaction.set(markerRef, { version: SESSION_RESET_VERSION, status: "complete", resetAt, completedAt: serverTimestamp() }, { merge: true });
-      });
-    }
-
-    if (state.sessionResetVersion !== SESSION_RESET_VERSION) {
-      state.sessions = [];
-      state.activeSessionId = null;
-      state.knownRemoteSessionIds.clear();
-      state.deletedSessionIds.clear();
-      state.pendingSessionDeletes.clear();
-      state.sessionResetVersion = SESSION_RESET_VERSION;
-      saveLocal();
-    }
-    state.sessionResetReady = true;
-    render();
-    void processPendingWorkshopQr();
-    return true;
-  })().catch((error) => {
-    if (ownsReset && markerRef) {
-      try { await state.firestore.setDoc(markerRef, { status: "failed", lastError: String(error?.message || error), failedAt: state.firestore.serverTimestamp() }, { merge: true }); } catch { /* Preserve the original failure for the console. */ }
-    }
-    console.error("Eski oturumlar sıfırlanamadı:", error);
-    state.sessionResetReady = false;
-    toast("Eski hatalı oturumlar temizlenemedi; giriş-çıkış akışı devam ediyor. Bağlantıyı kontrol et.", true);
-    window.setTimeout(() => {
-      if (state.firebaseReady && !state.sessionResetReady) void resetLegacySessionsOnce();
-    }, 5000);
-    return false;
-  }).finally(() => { state.sessionResetPromise = null; });
-  return state.sessionResetPromise;
-}
-
-async function cleanupPreviousBrokenSessions() {
-  const { collection, deleteDoc, doc, getDocsFromServer, setDoc } = state.firestore;
-  const usersRef = collection(state.db, "teams", TEAM_ID, "users");
-  const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
-  const [usersSnapshot, sessionsSnapshot] = await Promise.all([getDocsFromServer(usersRef), getDocsFromServer(sessionsRef)]);
-  const userIds = new Set(usersSnapshot.docs.map((profile) => profile.id));
-  const deleteIds = new Set();
-  const repairs = [];
-  const now = Date.now();
-  const invalidRecord = (session) => {
-    if (!session?.userId || !userIds.has(session.userId)) return true;
-    const startMs = sessionStartMs(session);
-    const endMs = session.endedAt ? asDate(session.endedAt).getTime() : NaN;
-    const summary = isMemberSummary(session);
-    const hasSavedTime = Math.max(0, Number(session.totalMs) || 0) > 0 || Object.values(session.dailyTotals || {}).some((value) => Number(value) > 0);
-    if (summary && !Number.isFinite(startMs)) return !hasSavedTime;
-    if (!summary) return !Number.isFinite(startMs) || !Number.isFinite(endMs) && Boolean(session.endedAt) || !session.endedAt || endMs <= startMs;
-    return Boolean(session.endedAt) && endMs <= startMs && !hasSavedTime;
-  };
-
-  for (const item of sessionsSnapshot.docs) {
-    const session = { id: item.id, ...item.data() };
-    if (invalidRecord(session)) deleteIds.add(item.id);
-    else if (isMemberSummary(session) && !Number.isFinite(sessionStartMs(session))) {
-      repairs.push(setDoc(doc(sessionsRef, item.id), { startedAt: new Date(now), endedAt: new Date(now) }, { merge: true }));
-    }
-  }
-  await Promise.all(repairs);
-  const deleteList = [...deleteIds];
-  for (let index = 0; index < deleteList.length; index += 100) {
-    await Promise.all(deleteList.slice(index, index + 100).map((id) => deleteDoc(doc(sessionsRef, id))));
-  }
-  state.sessions = state.sessions.filter((session) => !invalidRecord(session) && !deleteIds.has(session.id));
-  for (const id of deleteIds) {
-    state.knownRemoteSessionIds.delete(id);
-    state.deletedSessionIds.delete(id);
-    state.pendingSessionDeletes.delete(id);
-    if (state.activeSessionId === id) state.activeSessionId = null;
-  }
-  saveLocal();
-}
-
 async function connectFirebase() {
   if (!firebaseConfig.apiKey || !firebaseConfig.projectId || !firebaseConfig.appId) { setSync("offline", "Yerel önizleme"); return; }
   try {
@@ -369,51 +240,21 @@ async function connectFirebase() {
     await authSdk.signInAnonymously(state.auth);
     state.firebaseReady = true;
     setSync("", "Firestore'a bağlı");
-    void resetLegacySessionsOnce().catch((error) => console.error("Oturum hazırlığı tamamlanamadı:", error));
     const { collection, query, onSnapshot, orderBy } = dbSdk;
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "users"), orderBy("name")), (snapshot) => {
-      try {
-        mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-        state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
-      } catch (error) { console.error("Kullanıcı listesi ekrana aktarılamadı:", error); }
+      mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+      state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
     }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
-    let sessionsListenerAttached = false;
-    const attachSessionsListener = () => {
-      if (sessionsListenerAttached || !state.sessionResetReady) return false;
-      sessionsListenerAttached = true;
-      onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
-        try {
-          mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-          state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
-        } catch (error) { console.error("Unable to render session snapshot:", error); }
-      }, (error) => { console.error("Firestore sessions unavailable:", error); setSync("error", "Firestore erişim hatası"); });
-      return true;
-    };
-    void resetLegacySessionsOnce().then((ready) => {
-      if (ready && attachSessionsListener()) return;
-      const retryAttach = () => {
-        if (!state.firebaseReady || sessionsListenerAttached) return;
-        if (attachSessionsListener()) return;
-        window.setTimeout(retryAttach, 1500);
-      };
-      window.setTimeout(retryAttach, 1500);
-    }).catch((error) => console.error("Session reset background task failed:", error));
+    onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
+      mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+      state.sessionsSnapshotReady = true; refreshAfterRemoteSnapshot();
+    }, (error) => { console.error(error); setSync("error", "Firestore erişim hatası"); });
     const locationRef = dbSdk.doc(state.db, "teams", TEAM_ID, "settings", "location");
     dbSdk.onSnapshot(locationRef, (snapshot) => {
-      try {
-        if (snapshot.exists()) state.location = snapshot.data();
-        else if (state.location) saveLocation(state.location, false);
-        state.locationReady = true;
-        saveLocal(); render();
-        void processPendingWorkshopQr().catch((error) => console.error("QR işlemi başlatılamadı:", error));
-        void checkActiveLocation().catch((error) => console.error("Konum kontrolü başlatılamadı:", error));
-      } catch (error) {
-        console.error("Atölye konumu arayüze aktarılamadı:", error);
-        state.locationReady = true;
-        void processPendingWorkshopQr().catch((failure) => console.error("QR işlemi başlatılamadı:", failure));
-      }
-    }, (error) => { console.error("Konum ayarı okunamadı", error); state.locationReady = true; void processPendingWorkshopQr(); });
-  } catch (error) { console.error("Firebase bağlantısı kurulamadı:", error); state.firebaseReady = false; setSync("offline", "Cihazda kayıtlı"); toast("Firestore bağlantısı kurulamadı. Oturum başlatılamadı; bağlantı gelince sayfayı yenile.", true); }
+      if (snapshot.exists()) { state.location = snapshot.data(); saveLocal(); render(); }
+      else if (state.location) saveLocation(state.location, false);
+    }, (error) => console.error("Konum ayarı okunamadı", error));
+  } catch (error) { console.warn("Firebase bağlantısı yok; yerel kayıt kullanılacak.", error); state.firebaseReady = false; setSync("offline", "Cihazda kayıtlı"); }
 }
 function reconcileCurrentUser() {
   if (state.currentUserId && !state.users.some((user) => user.id === state.currentUserId) && state.firebaseReady) {
@@ -431,13 +272,11 @@ function saveUser(user) {
 function saveSession(session) {
   if (!state.firebaseReady) { saveLocal(); return Promise.resolve(); }
   const { doc, setDoc } = state.firestore;
-  const data = { userId: session.userId, startedAt: asDate(session.startedAt), startTime: asDate(session.startedAt) };
+  const data = { userId: session.userId, startedAt: asDate(session.startedAt) };
   if (session.endedAt) data.endedAt = asDate(session.endedAt);
   else if (isMemberSummary(session)) data.endedAt = state.firestore.deleteField();
   if (isMemberSummary(session)) { data.recordType = "member-summary"; data.totalMs = Math.max(0, Number(session.totalMs) || 0); data.dailyTotals = session.dailyTotals || {}; }
-  const writes = [setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })];
-  if (isMemberSummary(session)) writes.push(setDoc(doc(dbCollection("users"), session.userId), { totalMs: Math.max(0, Number(session.totalMs) || 0), dailyTotals: session.dailyTotals || {} }, { merge: true }));
-  return Promise.all(writes).then(() => { setSync("", "Firestore'a bağlı"); return true; }).catch((error) => { console.error("Oturum cihazda kayıtlı; Firestore eşitlemesi yapılamadı.", error); setSync("offline", "Cihazda kayıtlı"); saveLocal(); return false; });
+  return setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true }).then(() => { setSync("", "Firestore'a bağlı"); return true; }).catch((error) => { console.warn("Oturum cihazda kayıtlı; Firestore eşitlemesi yapılamadı.", error); setSync("offline", "Cihazda kayıtlı"); saveLocal(); return false; });
 }
 function isZeroDurationSession(session, now = Date.now()) {
   if (isMemberSummary(session) && durationMs(session, now) > 0) return false;
@@ -449,8 +288,6 @@ function isNamedTestProfile(user) {
 }
 function refreshAfterRemoteSnapshot() {
   reconcileCurrentUser(); render();
-  void processPendingWorkshopQr();
-  void checkActiveLocation();
 }
 async function cleanupZeroDurationRecords() {
   // Automatic profile/session deletion is disabled; only the confirmed manager action deletes records.
@@ -623,7 +460,7 @@ async function handleAuth(event) {
       if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
       state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; const session = activeSessionFor(user.id); state.activeSessionId = session?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
     }
-    $("authModal").hidden = true; $("authForm").reset(); render(); void processPendingWorkshopQr();
+    $("authModal").hidden = true; $("authForm").reset(); render();
   } catch (error) {
     console.error(error);
     errorEl.textContent = state.authMode === "register"
@@ -649,217 +486,59 @@ function setWorkshopLocation() {
     toast(message, true);
   }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
 }
-function getDevicePosition() {
-  if (!navigator.geolocation) return Promise.reject(new Error("Bu cihaz konum bilgisini desteklemiyor."));
-  return new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(resolve, (error) => reject(new Error(error.code === error.PERMISSION_DENIED ? "Konum izni verilmedi. Tarayıcı ayarlarından konum iznini aç." : "GPS konumu alınamadı. Konum servisini kontrol et.")), { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }));
-}
-function isInsideWorkshop(position) {
-  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return false;
-  const distance = distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
-  const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
-  return distance - accuracy <= MAX_MESAFE_METRE;
-}
-async function checkLocation() {
-  if (!KONUM_KONTROLU_AKTIF) return true;
-  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
-    toast("Atölye merkezi ayarlı değil. Kurucu önce Atölye Konumu kartından konumu kaydetmeli.", true);
-    return false;
-  }
-  try {
-    const position = await getDevicePosition();
+function checkLocation() {
+  if (!KONUM_KONTROLU_AKTIF) return Promise.resolve(true);
+  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) { toast("Atölye merkezi ayarlı değil; bu oturumda konum doğrulaması uygulanmıyor."); return Promise.resolve(true); }
+  if (!navigator.geolocation) { toast("Bu cihaz konum bilgisini desteklemiyor.", true); return Promise.resolve(false); }
+  return new Promise((resolve) => navigator.geolocation.getCurrentPosition((position) => {
     const distance = distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
-    const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
-    if (distance - accuracy > MAX_MESAFE_METRE) { toast(`Atölye konumunda değilsiniz (yaklaşık ${Math.round(distance)} m). QR oturumu açılmadı.`, true); return null; }
-    state.lastLocationCheckAt = Date.now();
-    state.outsideLocationSamples = 0;
-    return position;
-  } catch (error) { toast(error.message || "Konum alınamadı.", true); return false; }
+    if (distance > MAX_MESAFE_METRE) { toast(`Atölye konumunda değilsiniz (${Math.round(distance)} m). Giriş engellendi.`, true); resolve(false); }
+    else resolve(true);
+  }, () => { toast("Konum alınamadı. Konum iznini kontrol et.", true); resolve(false); }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 10000 }));
 }
 function signOut() {
   state.currentUserId = null; state.activeSessionId = null; saveLocal(); render();
   openAuth(state.users.length ? "login" : "register"); toast("Hesaptan çıkış yapıldı.");
 }
-function addElapsedByLocalDay(dailyTotals, startMs, endMs) {
-  let cursor = startMs;
-  while (cursor < endMs) {
-    const current = new Date(cursor);
-    const nextDay = new Date(current);
-    nextDay.setHours(24, 0, 0, 0);
-    const segmentEnd = Math.min(endMs, nextDay.getTime());
-    const dayKey = localDateKey(current);
-    dailyTotals[dayKey] = Math.max(0, Number(dailyTotals[dayKey]) || 0) + Math.max(0, segmentEnd - cursor);
-    cursor = segmentEnd;
-  }
-}
-
-async function closeActiveSession(reason = "Atölye yarıçapının dışına çıktığın için oturum otomatik kapatıldı.") {
+async function toggleCheck() {
+  if (state.checkBusy) return;
   const user = currentUser();
-  if (!user || state.checkBusy) return;
-  const sessionsToClose = activeSessionsFor(user.id);
-  if (!sessionsToClose.length) return;
-  state.checkBusy = true;
-  const endedAtMs = Date.now();
-  state.outsideLocationSamples = 0;
-  const primarySession = activeSessionFor(user.id) || sessionsToClose[0];
-  for (const session of sessionsToClose) {
-    if (session.id !== primarySession.id) {
-      session.endedAt = sessionStartMs(session);
-      continue;
-    }
-    const startedAtMs = sessionStartMs(session);
-    if (!Number.isFinite(startedAtMs)) { session.endedAt = endedAtMs; continue; }
-    if (isMemberSummary(session)) {
-      const elapsed = Math.max(0, endedAtMs - startedAtMs);
-      session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
-      session.dailyTotals = { ...(session.dailyTotals || {}) };
-      addElapsedByLocalDay(session.dailyTotals, startedAtMs, endedAtMs);
-    }
-    session.endedAt = Math.max(endedAtMs, startedAtMs);
-  }
-  state.activeSessionId = null;
-  saveLocal(); render();
-  toast("Konum sınırı dışında algılandı; oturum süresi kaydediliyor.");
+  if (!user) { openAuth("register"); return; }
+  const button = $("checkButton");
+  state.checkBusy = true; button.disabled = true;
   try {
-    const results = await Promise.all(sessionsToClose.map((session) => saveSession(session)));
-    if (results.some((result) => result === false)) {
-      console.error("Oturum yerelde kapatıldı ancak Firestore eşitlemesi başarısız oldu.");
-      setSync("error", "Süre eşitlenemedi");
-      toast("Oturum kapandı ve süre cihazda korundu; Firestore eşitlemesi başarısız, bağlantı gelince yeniden dene.", true);
-    } else {
-      setSync("", "Firestore'a bağlı");
-      toast(reason);
-    }
-  } catch (error) {
-    console.error("Oturum süresi Firestore'a yazılamadı:", error);
-    setSync("error", "Süre eşitlenemedi");
-    toast("Oturum kapandı ve süre cihazda korundu; Firestore yazımı başarısız oldu.", true);
-  } finally {
-    state.checkBusy = false;
-    render();
-  }
-}
-
-async function startSessionFromQr() {
-  const user = currentUser();
-  if (!user) { openAuth("login"); toast("Önce hesabına giriş yap.", true); return false; }
-  if (state.checkBusy) return false;
-  if (!state.firebaseReady || !state.db) { toast("Firestore bağlantısı kurulmadan oturum başlatılamadı. Bağlantı gelince sayfayı yenile.", true); return false; }
-  if (!state.sessionResetReady) return false;
-  if (!state.locationReady) { toast("Atölye konumu yükleniyor; birazdan yeniden dene.", true); return false; }
-  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) { toast("Atölye koordinatı ayarlı değil. Kurucu atölye konumunu kaydetmeli.", true); return false; }
-  state.checkBusy = true;
-  try {
-    const verifiedPosition = await checkLocation();
-    if (!verifiedPosition) return false;
-    const startedAt = Date.now();
-    const sessionId = memberSessionId(user.id);
-    let session = state.sessions.find((item) => item.id === sessionId);
-    if (!session) {
-      session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {}, startedAt, startTime: startedAt, endedAt: null };
-      state.sessions.unshift(session);
-    } else {
-      session.startedAt = startedAt; session.startTime = startedAt; session.endedAt = null;
-      session.recordType = "member-summary"; session.totalMs = Math.max(0, Number(session.totalMs) || 0); session.dailyTotals = session.dailyTotals || {};
-    }
-    state.activeSessionId = session.id;
-    saveLocal(); render();
-
-    const { doc, runTransaction } = state.firestore;
-    const sessionRef = doc(state.db, "teams", TEAM_ID, "sessions", sessionId);
-    const result = await runTransaction(state.db, async (transaction) => {
-      const snapshot = await transaction.get(sessionRef);
-      const remote = snapshot.exists() ? snapshot.data() : null;
-      if (remote && !remote.endedAt) {
-        return { alreadyActive: true, session: { ...remote, id: sessionId, userId: remote.userId || user.id, recordType: remote.recordType || "member-summary" } };
+    const openSession = activeSession();
+    if (openSession) {
+      const sessionsToClose = activeSessionsFor(user.id);
+      const closedAt = Date.now();
+      if (isMemberSummary(openSession)) {
+        const startedAt = sessionStartMs(openSession); const elapsed = Math.max(1000, closedAt - startedAt); const dayKey = localDateKey(new Date(startedAt));
+        openSession.totalMs = Math.max(0, Number(openSession.totalMs) || 0) + elapsed;
+        openSession.dailyTotals = { ...(openSession.dailyTotals || {}), [dayKey]: Math.max(0, Number(openSession.dailyTotals?.[dayKey]) || 0) + elapsed };
+        openSession.endedAt = closedAt;
+      } else {
+        const safeEnd = Math.max(closedAt, sessionStartMs(openSession) + 1000); openSession.endedAt = safeEnd;
       }
-      const mergedDaily = { ...(remote?.dailyTotals || {}) };
-      for (const [day, value] of Object.entries(session.dailyTotals || {})) mergedDaily[day] = Math.max(Number(mergedDaily[day]) || 0, Number(value) || 0);
-      const mergedTotal = Math.max(Number(remote?.totalMs) || 0, Number(session.totalMs) || 0);
-      const savedSession = { ...session, totalMs: mergedTotal, dailyTotals: mergedDaily, startedAt: new Date(startedAt), startTime: new Date(startedAt), endedAt: null };
-      transaction.set(sessionRef, {
-        userId: user.id,
-        recordType: "member-summary",
-        startedAt: new Date(startedAt),
-        startTime: new Date(startedAt),
-        endedAt: state.firestore.deleteField(),
-        totalMs: mergedTotal,
-        dailyTotals: mergedDaily
-      }, { merge: true });
-      transaction.set(doc(state.db, "teams", TEAM_ID, "users", user.id), { totalMs: mergedTotal, dailyTotals: mergedDaily }, { merge: true });
-      return { alreadyActive: false, session: savedSession };
-    });
-
-    session = result.session;
-    const existingIndex = state.sessions.findIndex((item) => item.id === sessionId);
-    if (existingIndex >= 0) state.sessions[existingIndex] = session;
-    else state.sessions.unshift(session);
-    state.activeSessionId = sessionId;
-    state.knownRemoteSessionIds.add(sessionId);
-    saveLocal(); render(); setSync("", "Firestore'a bağlı");
-    toast(result.alreadyActive ? "Açık atölye oturumun bulundu; sayaç mevcut başlangıç zamanından sürüyor." : "Konum doğrulandı; atölye oturumun ve süren başladı.");
-    return true;
-  } catch (error) {
-    console.error("QR oturumu açılamadı:", error);
-    setSync("error", "Oturum eşitlenemedi");
-    toast(`Konum doğrulandı ancak oturum Firestore'a yazılamadı: ${error?.message || "bağlantı hatası"}. Yerel sayaç korunuyor.`, true);
-    return false;
-  } finally {
-    state.checkBusy = false;
-    render();
-  }
-}
-
-async function processPendingWorkshopQr() {
-  if (!state.qrEntryPending || !currentUser() || !state.firebaseReady || !state.sessionResetReady || !state.locationReady) return;
-  if (state.checkBusy || state.locationCheckBusy) return;
-  if (!state.qrEntryPending) return;
-  state.qrEntryPending = false;
-  try {
-    const cleanUrl = new URL(window.location.href);
-    if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
-      cleanUrl.searchParams.delete("workshopQR");
-      window.history.replaceState({}, "", cleanUrl);
-    }
-    const existingActive = activeSessionFor(state.currentUserId);
-    if (existingActive && isMemberSummary(existingActive)) {
-      await checkActiveLocation();
+      // Eski yinelenen açık kayıtları sıfır süreyle kapat; süre tek kez hesaplansın.
+      sessionsToClose.filter((session) => session.id !== openSession.id).forEach((session) => { session.endedAt = session.startedAt; });
+      state.activeSessionId = null; saveLocal(); render();
+      toast("Çıkış yapıldı. Çalışma süren kaydedildi.");
+      await Promise.all(sessionsToClose.map((session) => saveSession(session)));
       return;
     }
-    await startSessionFromQr();
+    if (!(await checkLocation())) return;
+    const sessionId = memberSessionId(user.id); let session = state.sessions.find((item) => item.id === sessionId);
+    if (!session) { session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {}, startedAt: Date.now(), endedAt: null }; state.sessions.unshift(session); }
+    else { session.startedAt = Date.now(); session.endedAt = null; session.recordType = "member-summary"; session.dailyTotals = session.dailyTotals || {}; }
+    state.activeSessionId = session.id; saveLocal(); render();
+    toast("Atölye girişin kaydedildi. Kolay gelsin!");
+    await saveSession(session);
   } catch (error) {
-    console.error("QR oturum akışı tamamlanamadı:", error);
-    toast("QR oturumu başlatılamadı; pano kullanılmaya devam edebilir.", true);
-  }
-}
-
-async function checkActiveLocation() {
-  if (!state.firebaseReady || !state.sessionResetReady || !state.locationReady || !KONUM_KONTROLU_AKTIF || state.locationCheckBusy) return;
-  const session = activeSession();
-  if (!session || !currentUser()) {
-    if (state.qrEntryPending && currentUser()) await processPendingWorkshopQr();
-    return;
-  }
-  if (Date.now() - state.lastLocationCheckAt < 10000) return;
-  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
-    toast("Atölye merkezi bulunamadı; aktif oturum konum doğrulaması yapılamıyor.", true);
-    return;
-  }
-  state.locationCheckBusy = true;
-  try {
-    const position = await getDevicePosition();
-    const distance = distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
-    const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
-    state.lastLocationCheckAt = Date.now();
-    if (distance - accuracy > MAX_MESAFE_METRE) state.outsideLocationSamples += 1;
-    else state.outsideLocationSamples = 0;
-    if (state.outsideLocationSamples >= 2 && activeSessionFor(state.currentUserId)) await closeActiveSession(`Atölye alanından yaklaşık ${Math.round(distance)} m uzakta olduğun iki konum kontrolüyle doğrulandı; oturum kapatıldı.`);
-  } catch (error) {
-    if (Date.now() - state.lastLocationErrorAt > 60000) {
-      state.lastLocationErrorAt = Date.now();
-      toast(`${error.message} Aktif oturum açık kaldı; konum yeniden kontrol edilecek.`, true);
-    }
+    console.warn("Oturum yerel kaydıyla sürdürüldü.", error);
+    saveLocal();
+    setSync("offline", "Cihazda kayıtlı");
   } finally {
-    state.locationCheckBusy = false;
+    state.checkBusy = false; button.disabled = false; render();
   }
 }
 
@@ -867,7 +546,7 @@ function renderActive() {
   const active = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter).map((user) => activeSessionFor(user.id)).filter(Boolean).sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
   $("activeCount").textContent = String(active.length); $("activeCountLabel").textContent = `${active.length} KİŞİ`;
   if (!active.length) { const message = state.departmentFilter === "Tümü" ? "Şimdilik atölyede kimse yok" : `${state.departmentFilter} biriminden şu an atölyede kimse yok`; $("activeList").innerHTML = `<div class="empty-state"><span class="empty-icon">⌁</span><strong>${esc(message)}</strong><p>İlk giriş yapan sen olabilirsin.</p></div>`; return; }
-  $("activeList").innerHTML = active.map((session) => { const user = state.users.find((person) => person.id === session.userId); return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${prettyDuration(durationMs(session))}</span></div>`; }).join("");
+  $("activeList").innerHTML = active.map((session) => { const user = state.users.find((person) => person.id === session.userId); return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(durationMs(session))}</span></div>`; }).join("");
 }
 function renderRanking(now) {
   const filteredUsers = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter);
@@ -979,43 +658,13 @@ async function deleteManagedUser(userId) {
   }
 }
 
-const normalizeCleanupName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
-const protectedCleanupNames = new Set(["esma melike dolmus", "omer alp odabas"]);
-function isNurayProfile(user) {
-  const names = [user?.name, user?.adSoyad].map(normalizeCleanupName);
-  return !names.some((name) => protectedCleanupNames.has(name)) && names.includes("nuray");
-}
-
-function removeNurayFromLocalState() {
-  const arrays = [state.users, state.managerUsers].filter(Array.isArray);
-  const targetIds = new Set(arrays.flat().filter(isNurayProfile).map((user) => user.id).filter(Boolean));
-  let changed = false;
-  for (const users of arrays) {
-    const filtered = users.filter((user) => !isNurayProfile(user));
-    if (filtered.length !== users.length) {
-      users.splice(0, users.length, ...filtered);
-      changed = true;
-    }
-  }
-  if (Array.isArray(state.sessions)) {
-    const filteredSessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId) && ![session.userName, session.name, session.adSoyad].some((name) => normalizeCleanupName(name) === "nuray"));
-    if (filteredSessions.length !== state.sessions.length) {
-      state.sessions = filteredSessions;
-      changed = true;
-    }
-  }
-  for (const id of targetIds) {
-    state.pendingUserWrites?.delete(id);
-    state.knownRemoteUserIds?.delete(id);
-  }
-  if (changed && typeof writeLocal === "function") writeLocal();
-}
-
 // Açılışta hedef profilleri ve yalnızca bu profillere ait oturumları sunucudan temizle.
 let nurayStartupCleanupStarted = false;
 async function cleanupNurayRecordsOnStartup() {
   if (nurayStartupCleanupStarted || !state.firebaseReady || !state.db) return;
   nurayStartupCleanupStarted = true;
+  const normalizeCleanupName = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").toLocaleLowerCase("tr-TR").replace(/\s+/g, " ").trim();
+  const protectedNames = new Set(["esma melike dolmus", "omer alp odabas"]);
   try {
     const usersRef = collection(state.db, "teams", TEAM_ID, "users");
     const sessionsRef = collection(state.db, "teams", TEAM_ID, "sessions");
@@ -1024,9 +673,8 @@ async function cleanupNurayRecordsOnStartup() {
       getDocsFromServer(sessionsRef)
     ]);
     const targets = remoteUsers.docs.filter((item) => {
-      const data = item.data();
-      const matchingNames = [data.name, data.adSoyad].map(normalizeCleanupName);
-      return matchingNames.includes("nuray") && !matchingNames.some((name) => protectedCleanupNames.has(name));
+      const name = normalizeCleanupName(item.data().name);
+      return name === "nuray" && !protectedNames.has(name);
     });
     if (!targets.length) return;
 
@@ -1042,8 +690,8 @@ async function cleanupNurayRecordsOnStartup() {
       await deleteDoc(doc(usersRef, target.id));
     }
 
-    state.users = state.users.filter((user) => !targetIds.has(user.id) && !isNurayProfile(user));
-    if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id) && !isNurayProfile(user));
+    state.users = state.users.filter((user) => !targetIds.has(user.id));
+    if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id));
     state.sessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId));
     for (const id of targetIds) {
       state.pendingUserWrites?.delete(id);
@@ -1054,7 +702,6 @@ async function cleanupNurayRecordsOnStartup() {
     render();
   } catch (error) {
     console.error("Nuray hesaplarının açılış temizliği başarısız:", error);
-    nurayStartupCleanupStarted = false;
   }
 }
 
@@ -1065,8 +712,6 @@ const nurayCleanupWait = window.setInterval(() => {
 }, 500);
 
 function renderManagerPanel(now = Date.now()) {
-  removeNurayFromLocalState();
-  if (state.firebaseReady) cleanupNurayRecordsOnStartup();
   const panel = $("managerPanel");
   if (!panel) return;
   const authorized = canManageWorkshopLocation();
@@ -1097,7 +742,7 @@ function renderManagerPanel(now = Date.now()) {
     const active = activeSessionFor(user.id);
     const displayName = user.name || user.nameKey || "İsimsiz kayıt";
     const closeButton = active
-      ? '<span class="manager-inactive-label">Konumla otomatik kapanacak</span>'
+      ? `<button class="manager-action manager-close-action" type="button" data-manager-action="close" data-user-id="${esc(user.id)}">Oturumu Sonlandır</button>`
       : '<span class="manager-inactive-label">Açık oturum yok</span>';
     const deleteButton = isFounder
       ? '<button class="manager-action manager-delete-action" type="button" disabled title="Kurucu hesabı silinemez">Kurucu hesabı korunuyor</button>'
@@ -1170,16 +815,18 @@ function setDepartmentFilter(department) {
   });
   const now = Date.now(); renderDepartmentSummary(now); renderActive(); renderDepartmentRanking(now); renderRanking(now);
 }
-function renderContent() {
+function render() {
   const user = currentUser(); const session = activeSession(); const now = Date.now(); const activeCard = $("checkCard");
   if (user) {
     $("headerName").textContent = user.name.split(" ")[0]; $("avatarInitials").textContent = initials(user.name); $("greeting").innerHTML = `Merhaba, ${esc(user.name.split(" ")[0])}<span>.</span>`; $("welcomeSub").textContent = `${user.department} birimi · Bugünkü çalışmana hoş geldin.`; $("departmentPill").textContent = user.department.toLocaleUpperCase("tr-TR");
   } else { $("headerName").textContent = "Misafir"; $("avatarInitials").textContent = "HH"; $("greeting").innerHTML = `Merhaba<span>.</span>`; $("welcomeSub").textContent = "Atölye çalışmalarını takip etmeye hazır mısın?"; $("departmentPill").textContent = "BİRİMİN"; }
   const isCheckedIn = Boolean(session);
+  $("buttonIcon").textContent = isCheckedIn ? "↙" : "↗";
+  $("buttonText").textContent = isCheckedIn ? "Atölyeden Çıkış Yap" : "Atölyeye Giriş Yap";
   if (isCheckedIn) {
-    activeCard.classList.add("is-active"); $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE"; $("statusTitle").textContent = "Atölyedesin, kolay gelsin!"; $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Çıkış konumunla otomatik yapılacak`; $("timer").textContent = prettyDuration(durationMs(session, now)); $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
+    activeCard.classList.add("is-active"); $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE"; $("statusTitle").textContent = "Atölyedesin, kolay gelsin!"; $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Süren canlı olarak sayılıyor`; $("timer").innerHTML = clockDuration(durationMs(session, now)).replaceAll(":", "<span>:</span>"); $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE"; $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
   } else {
-    activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = state.qrEntryPending ? "Konum kontrolü arka planda sürüyor; bu sırada panoyu kullanabilirsin." : user ? "Atölye QR bağlantısıyla konumunu doğrulayıp oturum başlatabilirsin." : "Atölye QR oturumu için önce hesabına giriş yap."; $("timer").textContent = "0 gün 0 saat 0 dakika"; $("timerCaption").innerHTML = "GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA"; $("lastAction").textContent = state.qrEntryPending ? "Konum kontrolü arka planda" : user ? "Atölye QR bağlantısı bekleniyor" : "Hesap girişi bekleniyor";
+    activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = user ? "Hazır olduğunda giriş yaparak süreni başlat." : "Hazır olduğunda giriş yaparak süreni başlat."; $("timer").innerHTML = "00<span>:</span>00<span>:</span>00"; $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE"; $("lastAction").textContent = user ? "Bugünkü çalışmanı takip et" : "Giriş yapmak için dokun";
   }
   const total = user ? totalMs(user.id, now) : 0; $("totalTime").textContent = prettyDuration(total);
   const todays = user ? todayTotalMs(user.id, now) : 0; $("todayTime").textContent = prettyDuration(todays);
@@ -1203,11 +850,8 @@ function setRankingView(view) {
   $("peopleRankTab").classList.toggle("active", people); $("peopleRankTab").setAttribute("aria-selected", String(people));
 }
 function boot() {
-  readLocal();
-  setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
-  // Location lookup starts after startup/login; it does not delay dashboard controls.
-  state.qrEntryPending = true;
-  $("authForm").addEventListener("submit", handleAuth); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
+  readLocal(); setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+  $("authForm").addEventListener("submit", handleAuth); $("checkButton").addEventListener("click", toggleCheck); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
   document.querySelectorAll(".ranking-switch-button").forEach((button) => button.addEventListener("click", () => setRankingView(button.dataset.rankingView)));
@@ -1221,7 +865,7 @@ function boot() {
     if (!button || button.disabled) return;
     const { managerAction, userId } = button.dataset;
     button.disabled = true;
-  const action = managerAction === "refresh" ? refreshManagerUsers(true) : managerAction === "delete" ? deleteManagedUser(userId) : Promise.resolve();
+  const action = managerAction === "refresh" ? refreshManagerUsers(true) : managerAction === "delete" ? deleteManagedUser(userId) : managerAction === "close" ? terminateManagedSessions(userId) : Promise.resolve();
     action.finally(() => { if (button.isConnected) button.disabled = false; });
   });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
@@ -1230,16 +874,7 @@ function boot() {
   $("pin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("resetPin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date()); render(); state.timerHandle = setInterval(render, 1000);
-  const safelyCheckLocation = () => { void checkActiveLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error)); };
-  state.locationMonitorHandle = setInterval(safelyCheckLocation, LOCATION_CHECK_INTERVAL_MS);
-  document.addEventListener("visibilitychange", () => { try { if (document.visibilityState === "visible") safelyCheckLocation(); } catch (error) { console.error("Görünürlük konum kontrolü başlatılamadı:", error); } });
-  window.addEventListener("focus", () => { try { safelyCheckLocation(); } catch (error) { console.error("Odak konum kontrolü başlatılamadı:", error); } });
   const cached = currentUser(); if (!cached) openAuth(state.users.length ? "login" : "register"); else { $("authModal").hidden = true; }
   connectFirebase();
 }
-function render() {
-  try { renderContent(); }
-  catch (error) { console.error("Pano güncellenemedi:", error); }
-}
-try { boot(); }
-catch (error) { console.error("Uygulama başlatılamadı:", error); }
+boot();

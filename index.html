@@ -61,17 +61,18 @@
           <div class="check-content">
             <div class="status-icon" id="statusIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7c0 5.25 7 11 7 11s7-5.75 7-11a7 7 0 0 0-7-7Zm0 9.5a2.5 2.5 0 1 1 0-5 2.5 2.5 0 0 1 0 5Z"/></svg></div>
             <p class="status-kicker" id="statusKicker">ATÖLYE DURUMUN</p>
-            <h2 id="statusTitle" aria-live="polite">Atölye durumu</h2>
-            <p class="status-detail" id="statusDetail" aria-live="polite">Pano kullanıma hazır. QR bağlantısı kullanıldığında konum kontrolü arka planda yapılır.</p>
-            <div class="timer" id="timer" aria-live="polite" style="font-size:clamp(18px,2.8vw,34px);line-height:1.25;white-space:normal">0 gün 0 saat 0 dakika</div>
-            <div class="timer-caption" id="timerCaption">GÜN&nbsp;&nbsp;&nbsp; SAAT&nbsp;&nbsp;&nbsp; DAKİKA</div>
-            <p class="privacy-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 1 1 8 0v2h1v7H3V7h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z"/></svg> QR bağlantısı veya sayfa açılışında konum kontrol edilir; atölyedeysen oturum başlar, alandan çıkınca otomatik kapanır.</p>
+            <h2 id="statusTitle">Henüz giriş yapmadın</h2>
+            <p class="status-detail" id="statusDetail">Hazır olduğunda giriş yaparak süreni başlat.</p>
+            <div class="timer" id="timer" aria-live="polite">00<span>:</span>00<span>:</span>00</div>
+            <div class="timer-caption" id="timerCaption">SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE</div>
+            <button class="check-button" id="checkButton" type="button"><span id="buttonIcon">↗</span><span id="buttonText">Atölyeye Giriş Yap</span></button>
+            <p class="privacy-note"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 7V5a4 4 0 1 1 8 0v2h1v7H3V7h1Zm2 0h4V5a2 2 0 1 0-4 0v2Z"/></svg> Giriş ve çıkış saatlerin takım panosuna yansır</p>
           </div>
           <div class="card-footer"><span id="lastAction">Bugünkü çalışmanı takip et</span><span class="secure-label"><i></i> ZAMAN TAKİBİ AKTİF</span></div>
         </article>
 
         <aside class="side-column">
-          <article class="summary-card"><div class="summary-heading"><span class="summary-icon purple">◷</span><span class="summary-label">TOPLAM ÇALIŞMA SÜREN</span></div><div class="summary-value" id="totalTime" style="font-size:clamp(16px,1.8vw,24px);line-height:1.35;white-space:normal">0 gün 0 saat 0 dakika</div><div class="summary-foot"><span class="foot-dot"></span> Tüm atölye çalışmaların</div><div class="summary-rule"></div><div class="summary-bottom"><span>Bugünkü oturum</span><strong id="todayTime" style="font-size:clamp(13px,1.3vw,17px)">0 gün 0 saat 0 dakika</strong></div></article>
+          <article class="summary-card"><div class="summary-heading"><span class="summary-icon purple">◷</span><span class="summary-label">TOPLAM ÇALIŞMA SÜREN</span></div><div class="summary-value" id="totalTime">0 <small>s 0 dk</small></div><div class="summary-foot"><span class="foot-dot"></span> Tüm atölye çalışmaların</div><div class="summary-rule"></div><div class="summary-bottom"><span>Bugünkü oturum</span><strong id="todayTime">0 dk</strong></div></article>
           <article class="tip-card"><div class="tip-star" aria-hidden="true">✳</div><div class="tip-copy"><strong>Birlikte daha hızlıyız.</strong><p>Attığın her adım takımı hedefe yaklaştırır.</p></div></article>
           <article class="location-card" id="locationCard"><span class="location-icon">⌖</span><div class="location-copy"><strong>Atölye konumu</strong><p id="locationText">Önce atölye GPS konumunu ayarla</p></div><span class="location-state" id="locationState">KONUM GEREKLİ</span><button class="set-location-button" id="setLocationButton" type="button">Şu Anki Konumumu Atölye Olarak Ayarla</button></article>
         </aside>
@@ -89,9 +90,9 @@
             <button type="button" class="ranking-switch-button" id="peopleRankTab" role="tab" aria-selected="false" aria-controls="peopleRankView" data-ranking-view="people"><span>02</span> Kişiler Arası Sıralama</button>
           </div>
           <div class="rank-view" id="departmentRankView" role="tabpanel" aria-labelledby="departmentRankTab"><div class="panel-head"><div><strong>Birimlerin toplam çalışma süresi</strong><p>Üyelerin süreleri canlı olarak birim toplamına eklenir</p></div><span class="member-count">3 BİRİM</span></div><div class="department-ranking-list" id="departmentRankingList"></div></div>
-          <div class="rank-view" id="peopleRankView" role="tabpanel" aria-labelledby="peopleRankTab" hidden><div class="panel-head"><div><strong>Kişiler Arası Sıralama</strong><p id="rankingDescription">Toplam atölye süresine göre</p></div><span class="member-count">GÜN · SAAT · DAKİKA</span></div><div class="ranking-list" id="rankingList"></div></div>
+          <div class="rank-view" id="peopleRankView" role="tabpanel" aria-labelledby="peopleRankTab" hidden><div class="panel-head"><div><strong>Kişiler Arası Sıralama</strong><p id="rankingDescription">Toplam atölye süresine göre</p></div><span class="member-count">SAAT · DAKİKA · SANİYE</span></div><div class="ranking-list" id="rankingList"></div></div>
         </div>
-        <div class="data-note"><span>ⓘ</span> Çalışma süreleri gün, saat ve dakika olarak gösterilir; QR ile açılan aktif süre canlı hesaplanır.</div>
+        <div class="data-note"><span>ⓘ</span> Toplam süre, tamamlanan oturumların toplamıdır. Aktif oturum süresi canlı olarak gösterilir.</div>
       </section>
       <section class="manager-panel" id="managerPanel" aria-labelledby="managerTitle" hidden>
         <div class="section-heading manager-heading"><div><p class="eyebrow">KURUCU ARAÇLARI</p><h2 id="managerTitle">Yönetici / Kurucu <span>Paneli</span></h2></div><span class="manager-badge">KURUCU ERİŞİMİ</span></div>
