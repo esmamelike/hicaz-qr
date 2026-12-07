@@ -652,8 +652,12 @@ async function processPendingWorkshopQr() {
     const sessionWrite = saveSession(session);
     state.checkBusy = false;
     toast(state.qrResultMessage);
-    const saved = await sessionWrite;
-    if (saved === false) toast("Giriş yapıldı, süre cihazda korundu; Firestore eşitlemesi yeniden denenecek.", true);
+    void sessionWrite.then((saved) => {
+      if (saved === false) toast("Giriş yapıldı, süre cihazda korundu; Firestore eşitlemesi yeniden denenecek.", true);
+    }).catch((error) => {
+      console.error("QR oturumu Firestore'a yazılamadı:", error);
+      toast("Giriş yapıldı, süre cihazda korundu; Firestore eşitlemesi yeniden denenecek.", true);
+    });
     return true;
   } catch (error) {
     console.error("QR konum doğrulaması tamamlanamadı:", error);
