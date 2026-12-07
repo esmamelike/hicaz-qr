@@ -577,6 +577,26 @@ function waitForWorkshopLocationReady(maxWaitMs = 1500) {
     }, 100);
   });
 }
+function observeQrEntryLocation() {
+  if (!KONUM_KONTROLU_AKTIF) return;
+  const check = async () => {
+    if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
+      toast("Atölye konumu alınamadı; QR oturumu konum kontrolü olmadan başlatılıyor.");
+      return;
+    }
+    const request = state.qrPositionPromise || getDevicePosition().then((position) => ({ position })).catch((error) => ({ error }));
+    state.qrPositionPromise = null;
+    const result = await request;
+    if (result.error) throw result.error;
+    const distance = workshopDistance(result.position);
+    const accuracy = Math.max(0, Number(result.position.coords.accuracy) || 0);
+    state.lastLocationCheckAt = Date.now();
+    if (distance - accuracy > MAX_MESAFE_METRE) toast("Atölye konumunun dışındasın. QR oturumu açık bırakıldı.");
+  };
+  void waitForWorkshopLocationReady()
+    .then(check)
+    .catch((error) => console.warn("QR konum kontrolü tamamlanamadı; oturum açık kalacak.", error));
+}
 function workshopDistance(position) {
   if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return Infinity;
   return distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
@@ -607,35 +627,12 @@ async function processPendingWorkshopQr() {
     const user = currentUser();
     const existing = activeSessionFor(user.id);
     if (existing) {
-      await closeSessionAfterLeavingWorkshop("QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.");
       state.qrResultMessage = "Çıkış yapıldı, süre kaydedildi.";
+      await closeSessionAfterLeavingWorkshop("QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.");
       toast(state.qrResultMessage);
       return true;
     }
-    if (KONUM_KONTROLU_AKTIF) {
-      await waitForWorkshopLocationReady();
-      if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
-        toast("Atölye GPS noktası ayarlı değil; QR oturumu konum doğrulaması olmadan başlatılıyor.");
-      } else {
-        try {
-          const locationResult = state.qrPositionPromise ? await state.qrPositionPromise : { position: await getDevicePosition() };
-          state.qrPositionPromise = null;
-          if (locationResult.error) throw locationResult.error;
-          const position = locationResult.position;
-          const distance = workshopDistance(position);
-          const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
-          if (distance - accuracy > MAX_MESAFE_METRE) {
-            state.lastLocationCheckAt = Date.now();
-            state.outsideLocationSamples += 1;
-            toast(`Atölye konumunda değilsiniz (yaklaşık ${Math.round(distance)} m). Oturum açılmadı.`, true);
-            return false;
-          }
-        } catch (locationError) {
-          console.warn("QR girişinde konum doğrulanamadı; oturum engellenmeden sürdürülecek.", locationError);
-          toast(`${locationError?.message || "Konum alınamadı."} QR oturumu yine de başlatılıyor.`);
-        }
-      }
-    }
+    observeQrEntryLocation();
     state.checkBusy = true;
     const sessionId = memberSessionId(user.id);
     let session = state.sessions.find((item) => item.id === sessionId);
@@ -652,8 +649,11 @@ async function processPendingWorkshopQr() {
     state.outsideLocationSamples = 0;
     state.lastLocationCheckAt = Date.now();
     saveLocal(); render();
-    const saved = await saveSession(session);
-    toast(saved === false ? state.qrResultMessage + " Firestore eşitlemesi bağlantı gelince denenecek." : state.qrResultMessage, saved === false);
+    const sessionWrite = saveSession(session);
+    state.checkBusy = false;
+    toast(state.qrResultMessage);
+    const saved = await sessionWrite;
+    if (saved === false) toast("Giriş yapıldı, süre cihazda korundu; Firestore eşitlemesi yeniden denenecek.", true);
     return true;
   } catch (error) {
     console.error("QR konum doğrulaması tamamlanamadı:", error);
@@ -695,6 +695,7 @@ async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının 
     state.activeSessionId = null;
     state.outsideLocationSamples = 0;
     saveLocal(); render();
+    state.checkBusy = false;
     const results = await Promise.all(sessions.map((session) => saveSession(session)));
     toast(results.some((result) => result === false) ? "Oturum kapandı; süre cihazda korundu ve Firestore eşitlemesi denenecek." : reason, results.some((result) => result === false));
   } catch (error) {
