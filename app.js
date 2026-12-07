@@ -29,6 +29,7 @@ const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, 
 state.managerUsers = [];
 state.qrEntryPending = false;
 state.qrEntryBusy = false;
+state.qrResultMessage = "";
 state.qrPositionPromise = null;
 state.firebaseConnecting = true;
 state.locationReady = false;
@@ -239,7 +240,7 @@ function toast(message, error = false) { const el = $("toast"); el.textContent =
 
 async function connectFirebase() {
   if (!firebaseConfig.apiKey || !firebaseConfig.projectId || !firebaseConfig.appId) {
-    state.firebaseConnecting = false; state.sessionsSnapshotReady = true; state.locationReady = true;
+    state.firebaseConnecting = false; state.usersSnapshotReady = true; state.sessionsSnapshotReady = true; state.locationReady = true;
     setSync("offline", "Yerel önizleme");
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
     return;
@@ -262,9 +263,15 @@ async function connectFirebase() {
       try {
         mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
         state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
-      } catch (error) { console.error("Firestore user snapshot failed:", error); }
+        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+      } catch (error) {
+        console.error("Firestore user snapshot failed:", error);
+        state.usersSnapshotReady = true;
+        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+      }
     }, (error) => {
-      console.error(error); setSync("error", "Firestore erişim hatası");
+      console.error(error); state.usersSnapshotReady = true; setSync("error", "Firestore erişim hatası");
+      void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
     });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
       try {
@@ -296,7 +303,7 @@ async function connectFirebase() {
     });
   } catch (error) {
     console.warn("Firebase bağlantısı yok; yerel kayıt kullanılacak.", error);
-    state.firebaseReady = false; state.firebaseConnecting = false; state.sessionsSnapshotReady = true; state.locationReady = true;
+    state.firebaseReady = false; state.firebaseConnecting = false; state.usersSnapshotReady = true; state.sessionsSnapshotReady = true; state.locationReady = true;
     setSync("offline", "Cihazda kayıtlı");
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
   }
@@ -558,6 +565,18 @@ function preflightQrLocation() {
   if (state.qrPositionPromise || !state.locationReady || !state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return;
   state.qrPositionPromise = getDevicePosition().then((position) => ({ position })).catch((error) => ({ error }));
 }
+function waitForWorkshopLocationReady(maxWaitMs = 1500) {
+  if (state.locationReady) return Promise.resolve();
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const interval = setInterval(() => {
+      if (state.locationReady || Date.now() - startedAt >= maxWaitMs) {
+        clearInterval(interval);
+        resolve();
+      }
+    }, 100);
+  });
+}
 function workshopDistance(position) {
   if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return Infinity;
   return distanceMeters(position.coords.latitude, position.coords.longitude, Number(state.location.latitude), Number(state.location.longitude));
@@ -575,35 +594,47 @@ function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
   }
 }
 async function processPendingWorkshopQr() {
-  if (!state.qrEntryPending || state.qrEntryBusy || state.checkBusy || !currentUser() || !state.locationReady) return false;
-  if (state.firebaseConnecting || (state.firebaseReady && !state.sessionsSnapshotReady)) {
+  if (!state.qrEntryPending || state.qrEntryBusy || state.checkBusy) return false;
+  if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady))) {
     if (!activeSessionFor(state.currentUserId)) preflightQrLocation();
     return false;
   }
+  // Profil seçimi/girişi tamamlanmadan QR isteğini tüketme; kullanıcı hazır olduğunda
+  // profil ve oturum snapshot'larından sonra aynı istek yeniden işlenir.
+  if (!currentUser()) return false;
   state.qrEntryBusy = true;
   try {
     const user = currentUser();
     const existing = activeSessionFor(user.id);
     if (existing) {
       await closeSessionAfterLeavingWorkshop("QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.");
+      state.qrResultMessage = "Çıkış yapıldı, süre kaydedildi.";
+      toast(state.qrResultMessage);
       return true;
     }
-    if (!KONUM_KONTROLU_AKTIF) return false;
-    if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
-      toast("Atölye konumu henüz ayarlanmamış. Konum ayarlandıktan sonra QR bağlantısını yeniden aç.", true);
-      return false;
-    }
-    const locationResult = state.qrPositionPromise ? await state.qrPositionPromise : { position: await getDevicePosition() };
-    state.qrPositionPromise = null;
-    if (locationResult.error) throw locationResult.error;
-    const position = locationResult.position;
-    const distance = workshopDistance(position);
-    const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
-    if (distance - accuracy > MAX_MESAFE_METRE) {
-      state.lastLocationCheckAt = Date.now();
-      state.outsideLocationSamples += 1;
-      toast(`Atölye konumunda değilsiniz (yaklaşık ${Math.round(distance)} m). Oturum açılmadı.`, true);
-      return false;
+    if (KONUM_KONTROLU_AKTIF) {
+      await waitForWorkshopLocationReady();
+      if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
+        toast("Atölye GPS noktası ayarlı değil; QR oturumu konum doğrulaması olmadan başlatılıyor.");
+      } else {
+        try {
+          const locationResult = state.qrPositionPromise ? await state.qrPositionPromise : { position: await getDevicePosition() };
+          state.qrPositionPromise = null;
+          if (locationResult.error) throw locationResult.error;
+          const position = locationResult.position;
+          const distance = workshopDistance(position);
+          const accuracy = Math.max(0, Number(position.coords.accuracy) || 0);
+          if (distance - accuracy > MAX_MESAFE_METRE) {
+            state.lastLocationCheckAt = Date.now();
+            state.outsideLocationSamples += 1;
+            toast(`Atölye konumunda değilsiniz (yaklaşık ${Math.round(distance)} m). Oturum açılmadı.`, true);
+            return false;
+          }
+        } catch (locationError) {
+          console.warn("QR girişinde konum doğrulanamadı; oturum engellenmeden sürdürülecek.", locationError);
+          toast(`${locationError?.message || "Konum alınamadı."} QR oturumu yine de başlatılıyor.`);
+        }
+      }
     }
     state.checkBusy = true;
     const sessionId = memberSessionId(user.id);
@@ -617,11 +648,12 @@ async function processPendingWorkshopQr() {
       session.recordType = "member-summary"; session.totalMs = Math.max(0, Number(session.totalMs) || 0); session.dailyTotals = session.dailyTotals || {};
     }
     state.activeSessionId = session.id;
+    state.qrResultMessage = "Giriş yapıldı, süre başladı.";
     state.outsideLocationSamples = 0;
     state.lastLocationCheckAt = Date.now();
     saveLocal(); render();
     const saved = await saveSession(session);
-    toast(saved === false ? "Oturum başladı; Firestore eşitlemesi bağlantı gelince denenecek." : "Konum doğrulandı; atölye oturumun başladı.", saved === false);
+    toast(saved === false ? state.qrResultMessage + " Firestore eşitlemesi bağlantı gelince denenecek." : state.qrResultMessage, saved === false);
     return true;
   } catch (error) {
     console.error("QR konum doğrulaması tamamlanamadı:", error);
@@ -634,10 +666,9 @@ async function processPendingWorkshopQr() {
     state.qrPositionPromise = null;
     try {
       const cleanUrl = new URL(window.location.href);
-      if (cleanUrl.searchParams.get("workshopQR") === WORKSHOP_QR_TOKEN) {
-        cleanUrl.searchParams.delete("workshopQR");
-        window.history.replaceState({}, "", cleanUrl);
-      }
+      const acceptedQrKeys = new Set(["workshopqr", "qr", "code", "atolye"]);
+      for (const key of [...cleanUrl.searchParams.keys()]) if (acceptedQrKeys.has(key.toLowerCase())) cleanUrl.searchParams.delete(key);
+      window.history.replaceState({}, "", cleanUrl);
     } catch (error) { console.warn("QR adresi temizlenemedi:", error); }
     render();
   }
@@ -693,7 +724,7 @@ async function checkActiveWorkshopLocation() {
   } finally { state.locationCheckBusy = false; }
 }
 function signOut() {
-  state.currentUserId = null; state.activeSessionId = null; saveLocal(); render();
+  state.currentUserId = null; state.activeSessionId = null; state.qrResultMessage = ""; saveLocal(); render();
   openAuth(state.users.length ? "login" : "register"); toast("Hesaptan çıkış yapıldı.");
 }
 async function toggleCheck() {
@@ -1022,8 +1053,12 @@ function render() {
     activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = user ? "Hazır olduğunda giriş yaparak süreni başlat." : "Hazır olduğunda giriş yaparak süreni başlat."; $("timer").innerHTML = "00<span>:</span>00<span>:</span>00"; $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE"; $("lastAction").textContent = user ? "Bugünkü çalışmanı takip et" : "Giriş yapmak için dokun";
   }
   if (!isCheckedIn) {
-    $("statusDetail").textContent = state.qrEntryPending && user ? "QR konum ve oturum kontrolü arka planda sürüyor; pano kullanılabilir." : user ? "Kapıdaki tek QR kodunu ilk okutmada giriş, ikinci okutmada çıkış yapılır." : "Önce hesabına giriş yap; kapıdaki tek QR kodu giriş ve çıkışını kaydeder.";
-    $("lastAction").textContent = state.qrEntryPending && user ? "QR oturumu işleniyor" : user ? "Tek QR okutulmasını bekliyor" : "Hesap girişi bekleniyor";
+    $("statusDetail").textContent = state.qrEntryPending ? user ? "QR isteği alındı; profil ve oturum bilgileri yüklenince işlem yapılacak. Pano kullanılabilir." : "QR isteği alındı. Hesabını seçip giriş yaptığında işlem devam edecek; pano kullanılabilir." : user ? "Kapıdaki QR kodunu ilk okutmada giriş, ikinci okutmada çıkış yapılır." : "Önce hesabına giriş yap; kapıdaki QR kodu giriş ve çıkışını kaydeder.";
+    $("lastAction").textContent = state.qrEntryPending ? "QR oturumu işleniyor" : state.qrResultMessage || (user ? "QR okutulmasını bekliyor" : "Hesap girişi bekleniyor");
+  }
+  if (state.qrResultMessage) {
+    $("statusDetail").textContent = state.qrResultMessage + (isCheckedIn ? " · Giriş saatin " + formatTime(session.startedAt) + " · Süren canlı olarak sayılıyor" : "");
+    if (!isCheckedIn) $("lastAction").textContent = state.qrResultMessage;
   }
   const total = user ? totalMs(user.id, now) : 0; $("totalTime").textContent = prettyDuration(total);
   const todays = user ? todayTotalMs(user.id, now) : 0; $("todayTime").textContent = prettyDuration(todays);
@@ -1046,9 +1081,25 @@ function setRankingView(view) {
   $("departmentRankTab").classList.toggle("active", !people); $("departmentRankTab").setAttribute("aria-selected", String(!people));
   $("peopleRankTab").classList.toggle("active", people); $("peopleRankTab").setAttribute("aria-selected", String(people));
 }
+function captureWorkshopQrRequest() {
+  let matchedKeys = [];
+  try {
+    const url = new URL(window.location.href);
+    const accepted = new Set(["workshopqr", "qr", "code", "atolye"]);
+    matchedKeys = [...new Set([...url.searchParams.keys()].filter((key) => accepted.has(key.toLowerCase())))];
+    if (!matchedKeys.length) return false;
+    matchedKeys.forEach((key) => url.searchParams.delete(key));
+    try { window.history.replaceState({}, "", url); }
+    catch (error) { console.warn("QR parametresi adres çubuğundan temizlenemedi:", error); }
+    return true;
+  } catch (error) {
+    console.error("QR bağlantısı okunamadı:", error);
+    return matchedKeys.length > 0;
+  }
+}
 function boot() {
   readLocal();
-  state.qrEntryPending = new URLSearchParams(window.location.search).get("workshopQR") === WORKSHOP_QR_TOKEN;
+  state.qrEntryPending = captureWorkshopQrRequest();
   state.locationReady = Boolean(state.location);
   setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
   $("authForm").addEventListener("submit", handleAuth); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
