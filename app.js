@@ -311,10 +311,46 @@ function sessionFingerprint(session) {
   return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? JSON.stringify(session.dailyTotals || {}) : ""}`;
 }
 
+function sanitizeSessionRecord(session) {
+  if (!session || typeof session !== "object" || !session.id || !session.userId) return null;
+  const userId = canonicalUserId(session.userId);
+  if (state.deletedSessionIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) return null;
+  const summary = isMemberSummary(session) || session.id === memberSessionId(userId);
+  const startMs = sessionStartMs(session);
+  const rawTotal = Number(session.totalMs);
+  const safeTotalMs = Number.isFinite(rawTotal) ? Math.max(0, rawTotal) : 0;
+  const hasEndedAt = session.endedAt !== undefined && session.endedAt !== null && session.endedAt !== "";
+  const endMs = hasEndedAt ? asDate(session.endedAt).getTime() : NaN;
+
+  if (!Number.isFinite(startMs) && (!summary || safeTotalMs <= 0)) return null;
+  if (!hasEndedAt && !Number.isFinite(startMs)) return null;
+  if (!summary && hasEndedAt && (!Number.isFinite(endMs) || endMs <= startMs)) return null;
+
+  const normalized = { ...session, userId };
+  if (summary) {
+    normalized.recordType = "member-summary";
+    normalized.totalMs = safeTotalMs;
+    normalized.dailyTotals =
+      session.dailyTotals && typeof session.dailyTotals === "object" ? { ...session.dailyTotals } : {};
+  }
+  if (hasEndedAt && !Number.isFinite(endMs)) {
+    normalized.endedAt = Number.isFinite(startMs) ? startMs : Date.now();
+  }
+  return normalized;
+}
+
 function deduplicateSessions(sessions) {
   const seen = new Set();
   const result = [];
-  for (const session of sessions) {
+  const ordered = [...sessions].sort(
+    (a, b) => Number(b?.id === memberSessionId(b?.userId)) - Number(a?.id === memberSessionId(a?.userId))
+  );
+  for (const rawSession of ordered) {
+    const session = sanitizeSessionRecord(rawSession);
+    if (!session) {
+      if (rawSession?.id) state.deletedSessionIds.add(rawSession.id);
+      continue;
+    }
     const key = sessionFingerprint(session);
     if (seen.has(key)) {
       state.deletedSessionIds.add(session.id);
@@ -569,10 +605,14 @@ function mergeRemoteUsers(remoteUsers) {
         session.userId === local.id ? { ...session, userId: remote.id } : session
       );
     }
+    const pendingLocal = Boolean(local && state.pendingUserWrites.has(remote.id));
     return {
       ...local,
       ...remote,
-      pinHash: remote.pinHash || local?.pinHash || "",
+      name: pendingLocal && local.name ? local.name : remote.name,
+      nameKey: pendingLocal && local.nameKey ? local.nameKey : remote.nameKey,
+      department: pendingLocal && DEPARTMENTS.includes(local.department) ? local.department : remote.department,
+      pinHash: pendingLocal ? local.pinHash || remote.pinHash || "" : remote.pinHash || local?.pinHash || "",
       deviceId: remote.deviceId || local?.deviceId || ""
     };
   });
@@ -628,7 +668,9 @@ function mergeRemoteSessions(remoteSessions) {
     .map((session) =>
       canonicalUserId(session.userId) !== session.userId ? { ...session, userId: canonicalUserId(session.userId) } : session
     )
+    .map((session) => sanitizeSessionRecord(session))
     .filter((session) => {
+      if (!session) return false;
       const start = sessionStartMs(session);
       const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
       const fingerprint = `${session.userId}|${session.recordType || "legacy"}|${start}|${end}|${Number(session.totalMs) || 0}`;
@@ -731,7 +773,26 @@ function mergeRemoteSessions(remoteSessions) {
       return cleaned;
     });
   sessionsToSync.push(...localOnly);
-  state.sessions = deduplicateSessions([...merged, ...localOnly]).sort(
+  const combinedSessions = deduplicateSessions([...merged, ...localOnly]);
+  const activeSummaryByUser = new Map();
+  combinedSessions.forEach((session) => {
+    if (isMemberSummary(session) && !session.endedAt && Number.isFinite(sessionStartMs(session))) {
+      activeSummaryByUser.set(session.userId, session);
+    }
+  });
+  combinedSessions.forEach((session) => {
+    const activeSummary = activeSummaryByUser.get(session.userId);
+    if (activeSummary && session.id !== activeSummary.id && !session.endedAt) {
+      const summaryStart = sessionStartMs(activeSummary);
+      const staleStart = sessionStartMs(session);
+      session.endedAt = Number.isFinite(staleStart) ? Math.max(summaryStart, staleStart) : summaryStart;
+      session.sessionStartTime = null;
+      session.activeSession = false;
+      session.isInside = false;
+      sessionsToSync.push(session);
+    }
+  });
+  state.sessions = deduplicateSessions(combinedSessions).sort(
     (a, b) => (asDate(b.startedAt).getTime() || 0) - (asDate(a.startedAt).getTime() || 0)
   );
   saveLocal();
