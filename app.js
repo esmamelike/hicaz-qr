@@ -444,12 +444,17 @@ function mergeRemoteSessions(remoteSessions) {
     const localVersion = sessionUpdatedAtMs(local);
     const remoteVersion = sessionUpdatedAtMs(remote);
 
+    // Uzak sürüm açıkça daha yeniyse yerel eski toplamı üzerine yazma.
+    if (remoteVersion > localVersion) {
+      return { ...local, ...remote };
+    }
+
     if (localVersion > remoteVersion) {
       sessionsToSync.push(local);
       return local;
     }
 
-    if (local.endedAt && !remote.endedAt && remoteVersion <= localVersion) {
+    if (local.endedAt && !remote.endedAt) {
       sessionsToSync.push(local);
       return local;
     }
@@ -462,14 +467,14 @@ function mergeRemoteSessions(remoteSessions) {
         mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
       }
 
-      if (localTotal >= remoteTotal) {
+      if (localTotal > remoteTotal) {
         const winner = {
           ...remote,
           ...local,
           totalMs: localTotal,
           dailyTotals: mergedDailyTotals
         };
-        if (localTotal > remoteTotal) sessionsToSync.push(winner);
+        sessionsToSync.push(winner);
         return winner;
       }
 
@@ -594,12 +599,15 @@ async function connectFirebase() {
       try {
         if (snapshot.exists()) {
           state.location = snapshot.data();
+          state.locationReady = true;
           saveLocal();
           render();
         } else if (state.location) {
+          state.locationReady = true;
           saveLocation(state.location, false);
+        } else {
+          state.locationReady = true;
         }
-        state.locationReady = true;
         void tryAutoStartSessionOnVisit();
         void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       } catch (failure) {
@@ -1114,7 +1122,7 @@ function getDevicePosition() {
       navigator.geolocation.getCurrentPosition(
         resolve,
         (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
       );
     } catch (error) {
       reject(error);
