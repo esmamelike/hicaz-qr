@@ -206,6 +206,15 @@ const formatTime = (value) => {
     : "--:--";
 };
 
+function hasValidWorkshopQrParam() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("workshopQR") === WORKSHOP_QR_TOKEN;
+  } catch {
+    return false;
+  }
+}
+
 function isZeroDurationSession(session, now = Date.now()) {
   if (isMemberSummary(session) && durationMs(session, now) > 0) return false;
   return !Number.isFinite(sessionStartMs(session)) || Boolean(session.endedAt && durationMs(session, now) <= 0);
@@ -954,7 +963,10 @@ function completeUserLogin(user, greetingText) {
   state.deviceOwnerId = state.deviceOwnerId || user.id;
   const session = startMemberSession(user, Date.now());
   state.activeSessionId = session.id;
-  state.qrResultMessage = "Atölyeye giriş yapıldı, süre sayılıyor.";
+  state.qrEntryPending = false;
+  state.qrResultMessage = hasValidWorkshopQrParam()
+    ? "QR ile atölyeye giriş yapıldı, süre sayılıyor."
+    : "Atölyeye giriş yapıldı, süre sayılıyor.";
   saveLocal();
   void saveSession(session);
   toast(greetingText);
@@ -1792,15 +1804,21 @@ function boot() {
     new Date()
   );
 
+  const qrFromUrl = hasValidWorkshopQrParam();
+  state.qrEntryPending = qrFromUrl;
   const cached = currentUser();
   if (!cached) {
     openAuth(state.users.length ? "login" : "register");
   } else {
     $("authModal").hidden = true;
     const existingSession = activeSessionFor(cached.id);
-    if (!existingSession) {
+    if (qrFromUrl || !existingSession) {
       const freshSession = startMemberSession(cached, Date.now());
       state.activeSessionId = freshSession.id;
+      state.qrEntryPending = false;
+      state.qrResultMessage = qrFromUrl
+        ? "QR ile atölyeye giriş yapıldı, süre sayılıyor."
+        : "Atölyeye giriş yapıldı, süre sayılıyor.";
       saveLocal();
       void saveSession(freshSession);
     }
