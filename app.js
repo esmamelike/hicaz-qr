@@ -141,8 +141,9 @@ const isMemberSummary = (session) => session?.recordType === "member-summary" ||
 
 const asDate = (value) => {
   try {
-    if (!value) return new Date(NaN);
+    if (value === undefined || value === null || value === "") return new Date(NaN);
     if (value instanceof Date) return value;
+    if (typeof value === "number") return new Date(value);
     if (typeof value?.toDate === "function") return value.toDate();
     return new Date(value);
   } catch {
@@ -301,8 +302,6 @@ const activeSessionsFor = (userId) =>
           (item) =>
             item.userId === userId &&
             !item.endedAt &&
-            item.activeSession !== false &&
-            item.isInside !== false &&
             Number.isFinite(sessionStartMs(item))
         )
         .sort(
@@ -611,17 +610,17 @@ function mergeRemoteSessions(remoteSessions) {
       if (aliasMigratedIds.has(remote.id)) sessionsToSync.push(remote);
       return remote;
     }
-    if (
-      aliasMigratedIds.has(remote.id) ||
-      (local.userId !== remote.userId && state.userIdAliases[local.userId] === remote.userId)
-    ) {
-      sessionsToSync.push({ ...local, ...remote });
+    if (!local.endedAt && Number.isFinite(sessionStartMs(local))) {
+      return {
+        ...remote,
+        ...local,
+        endedAt: null,
+        activeSession: true,
+        isInside: true
+      };
     }
     const localEnd = local.endedAt ? asDate(local.endedAt).getTime() : 0;
     const remoteEnd = remote.endedAt ? asDate(remote.endedAt).getTime() : 0;
-    if (!local.endedAt && Number.isFinite(sessionStartMs(local))) {
-      return local;
-    }
     if (localEnd > remoteEnd) {
       sessionsToSync.push(local);
       return { ...remote, endedAt: local.endedAt, activeSession: false, isInside: false, sessionStartTime: null };
@@ -945,7 +944,7 @@ async function createUserIfAbsent(user) {
   return result;
 }
 
-function useExistingUser(user) {
+function completeUserLogin(user, greetingText) {
   const index = state.users.findIndex((item) => item.id === user.id);
   if (index < 0) state.users.push(user);
   else state.users[index] = user;
@@ -958,11 +957,15 @@ function useExistingUser(user) {
   state.qrResultMessage = "Atölyeye giriş yapıldı, süre sayılıyor.";
   saveLocal();
   void saveSession(session);
-  toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
+  toast(greetingText);
   $("authModal").hidden = true;
   $("authForm").reset();
   render();
   void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
+}
+
+function useExistingUser(user) {
+  completeUserLogin(user, `Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
 }
 
 async function resetPin() {
@@ -1092,17 +1095,7 @@ async function handleAuth(event) {
         $("fullName").value = existing.name || name;
         return;
       }
-      state.users.push(user);
-      state.currentUserId = user.id;
-      state.rememberMe = true;
-      if ($("rememberMe")) $("rememberMe").checked = true;
-      state.deviceOwnerId = user.id;
-      const session = startMemberSession(user, Date.now());
-      state.activeSessionId = session.id;
-      state.qrResultMessage = "Atölyeye giriş yapıldı, süre sayılıyor.";
-      saveLocal();
-      void saveSession(session);
-      toast(`Hoş geldin, ${name.split(" ")[0]}!`);
+      completeUserLogin(user, `Hoş geldin, ${name.split(" ")[0]}!`);
     } else {
       const loginKey = normalizeName($("fullName").value);
       let account = state.users.find((item) => normalizedProfileName(item) === loginKey) || null;
@@ -1126,22 +1119,8 @@ async function handleAuth(event) {
         errorEl.textContent = "PIN hatalı. PIN'ini kontrol et veya PIN'imi Unuttum seçeneğini kullan.";
         return;
       }
-      const user = account;
-      if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
-      state.rememberMe = $("rememberMe") ? $("rememberMe").checked : true;
-      state.currentUserId = user.id;
-      if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
-      const session = startMemberSession(user, Date.now());
-      state.activeSessionId = session.id;
-      state.qrResultMessage = "Atölyeye giriş yapıldı, süre sayılıyor.";
-      saveLocal();
-      void saveSession(session);
-      toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
+      completeUserLogin(account, `Tekrar hoş geldin, ${account.name.split(" ")[0]}!`);
     }
-    $("authModal").hidden = true;
-    $("authForm").reset();
-    render();
-    void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
   } catch (error) {
     console.error(error);
     errorEl.textContent =
@@ -1199,32 +1178,6 @@ function setWorkshopLocation() {
       toast(message, true);
     },
     { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-  );
-}
-
-function checkLocation() {
-  if (!KONUM_KONTROLU_AKTIF) return Promise.resolve(true);
-  if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) {
-    return Promise.resolve(true);
-  }
-  if (!navigator.geolocation) return Promise.resolve(true);
-  return new Promise((resolve) =>
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const distance = distanceMeters(
-          position.coords.latitude,
-          position.coords.longitude,
-          Number(state.location.latitude),
-          Number(state.location.longitude)
-        );
-        if (distance > MAX_MESAFE_METRE) {
-          toast(`Atölye konumunun dışındasın (${Math.round(distance)} m); oturum açık tutuldu.`);
-        }
-        resolve(true);
-      },
-      () => resolve(true),
-      { enableHighAccuracy: true, timeout: 8000, maximumAge: 10000 }
-    )
   );
 }
 
@@ -1287,9 +1240,11 @@ function startMemberSession(user, startedAt = Date.now()) {
   let session = state.sessions.find((item) => item.id === sessionId);
   if (!session) {
     session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {} };
-    state.sessions.unshift(session);
+  } else {
+    state.sessions = state.sessions.filter((item) => item.id !== sessionId);
   }
   Object.assign(session, {
+    id: sessionId,
     userId: user.id,
     recordType: "member-summary",
     totalMs: Math.max(0, Number(session.totalMs) || 0),
@@ -1302,6 +1257,7 @@ function startMemberSession(user, startedAt = Date.now()) {
     activeSession: true,
     isInside: true
   });
+  state.sessions.unshift(session);
   state.activeSessionId = session.id;
   return session;
 }
@@ -1403,43 +1359,6 @@ function signOut() {
     );
   } else {
     toast("Hesaptan çıkış yapıldı.");
-  }
-}
-
-async function toggleCheck() {
-  if (state.checkBusy) return;
-  const user = currentUser();
-  if (!user) {
-    openAuth(state.users.length ? "login" : "register");
-    return;
-  }
-  state.checkBusy = true;
-  try {
-    const openSession = activeSession();
-    if (openSession) {
-      const closedSessions = closeActiveSessionsNow(user, Date.now());
-      state.qrResultMessage = "Çıkış yapıldı, süre kaydedildi.";
-      saveLocal();
-      render();
-      toast("Çıkış yapıldı. Çalışma süren kaydedildi.");
-      await Promise.all(closedSessions.map((session) => saveSession(session)));
-      return;
-    }
-    await checkLocation();
-    const session = startMemberSession(user, Date.now());
-    state.activeSessionId = session.id;
-    state.qrResultMessage = "Atölyeye giriş yapıldı, süre sayılıyor.";
-    saveLocal();
-    render();
-    toast("Atölye girişin kaydedildi. Kolay gelsin!");
-    await saveSession(session);
-  } catch (error) {
-    console.warn("Oturum yerel kaydıyla sürdürüldü.", error);
-    saveLocal();
-    setSync("offline", "Cihazda kayıtlı");
-  } finally {
-    state.checkBusy = false;
-    render();
   }
 }
 
