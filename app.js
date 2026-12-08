@@ -469,8 +469,7 @@ function saveLocal() {
         ? localDateKey(new Date(startedAt))
         : session.sessionDate || (Number.isFinite(startedAt) ? localDateKey(new Date(startedAt)) : "");
     });
-    const activeUserId = state.currentUserId || state.deviceOwnerId;
-    const active = activeSessionFor(activeUserId);
+    const active = activeSessionFor(state.currentUserId);
     const startTime = active ? sessionStartMs(active) : null;
     state.activeSessionId = active?.id || null;
     const activeSnapshot = active
@@ -1487,7 +1486,10 @@ function signOut() {
   const closedSessions = closeActiveSessionsNow(currentUser(), Date.now());
   state.currentUserId = null;
   state.activeSessionId = null;
+  state.qrEntryPending = false;
+  state.qrActionCompleted = false;
   state.qrResultMessage = "";
+  state.outsideLocationSamples = 0;
   state.authMode = state.users.length ? "login" : "register";
   saveLocal();
   render();
