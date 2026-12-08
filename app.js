@@ -25,24 +25,57 @@ const DEVICE_ID_KEY = "hicazAtolye_deviceId";
 const TEAM_ID = "hicaz-hyperloop";
 const $ = (id) => document.getElementById(id);
 const DEPARTMENTS = ["Yazılım", "Elektronik", "Mekanik"];
-const state = { users: [], sessions: [], currentUserId: null, rememberMe: true, deviceOwnerId: null, deviceId: null, knownRemoteUserIds: new Set(), knownRemoteSessionIds: new Set(), deletedUserIds: new Set(), deletedSessionIds: new Set(), pendingUserDeletes: new Set(), pendingSessionDeletes: new Set(), pendingUserWrites: new Set(), userIdAliases: {}, activeSessionId: null, location: null, departmentFilter: "Tümü", authMode: "register", db: null, auth: null, firestore: null, firebaseReady: false, usersSnapshotReady: false, sessionsSnapshotReady: false, cleanupPromise: null, checkBusy: false, timerHandle: null, toastHandle: null, writeQueue: Promise.resolve() };
-state.managerUsers = [];
-state.qrEntryPending = false;
-state.qrEntryBusy = false;
-state.qrRetryHandle = null;
-state.qrActionCompleted = false;
-state.qrResultMessage = "";
-state.qrPositionPromise = null;
-state.firebaseConnecting = true;
-state.locationReady = false;
-state.locationCheckBusy = false;
-state.outsideLocationSamples = 0;
-state.lastLocationCheckAt = 0;
-state.lastLocationErrorAt = 0;
-state.locationMonitorHandle = null;
-state.managerRefreshPromise = null;
-state.managerRefreshError = "";
-state.managerLastRefresh = 0;
+
+const state = {
+  users: [],
+  sessions: [],
+  currentUserId: null,
+  rememberMe: true,
+  deviceOwnerId: null,
+  deviceId: null,
+  knownRemoteUserIds: new Set(),
+  knownRemoteSessionIds: new Set(),
+  deletedUserIds: new Set(),
+  deletedSessionIds: new Set(),
+  pendingUserDeletes: new Set(),
+  pendingSessionDeletes: new Set(),
+  pendingUserWrites: new Set(),
+  userIdAliases: {},
+  activeSessionId: null,
+  location: null,
+  departmentFilter: "Tümü",
+  authMode: "register",
+  db: null,
+  auth: null,
+  firestore: null,
+  firebaseReady: false,
+  usersSnapshotReady: false,
+  sessionsSnapshotReady: false,
+  cleanupPromise: null,
+  checkBusy: false,
+  autoStartBusy: false,
+  timerHandle: null,
+  toastHandle: null,
+  writeQueue: Promise.resolve(),
+  managerUsers: [],
+  qrEntryPending: false,
+  qrEntryBusy: false,
+  qrRetryHandle: null,
+  qrActionCompleted: false,
+  qrResultMessage: "",
+  qrPositionPromise: null,
+  firebaseConnecting: true,
+  locationReady: false,
+  locationCheckBusy: false,
+  outsideLocationSamples: 0,
+  lastLocationCheckAt: 0,
+  lastLocationErrorAt: 0,
+  locationMonitorHandle: null,
+  managerRefreshPromise: null,
+  managerRefreshError: "",
+  managerLastRefresh: 0
+};
+
 const RETIRED_USER_IDS = ["57275721-4ce6-4b23-b78a-57741027f086", "a5cff2a2-f789-42a1-bf22-afca68f4d242"];
 const PRESERVED_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9", "308bcf06-9084-4c9b-97e9-814941520829"];
 const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3840-49a4-922a-d559d024d1a9"];
@@ -55,30 +88,64 @@ const normalizeName = (value) => String(value || "").normalize("NFKC").trim().re
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
-const displayProfileName = (user) => { const name = cleanDisplayName(user?.name); if (!name) return ""; const key = normalizedProfileName(user); return normalizeName(name) === key ? name : cleanDisplayName(user?.nameKey).replace(/(^|\s)\p{L}/gu, (match) => match.toLocaleUpperCase("tr-TR")); };
-const canonicalUserId = (id) => { const seen = new Set(); let current = id; while (state.userIdAliases[current] && !seen.has(current)) { seen.add(current); current = state.userIdAliases[current]; } return current; };
-const uniqueUsers = (users = state.users) => { const seen = new Set(); return users.filter((user) => { const keys = [user.id && `id:${user.id}`, normalizedProfileName(user) && `name:${normalizedProfileName(user)}`].filter(Boolean); if (keys.some((key) => seen.has(key))) return false; keys.forEach((key) => seen.add(key)); return true; }); };
+const displayProfileName = (user) => {
+  const name = cleanDisplayName(user?.name);
+  if (!name) return "";
+  const key = normalizedProfileName(user);
+  return normalizeName(name) === key ? name : cleanDisplayName(user?.nameKey).replace(/(^|\s)\p{L}/gu, (match) => match.toLocaleUpperCase("tr-TR"));
+};
+const canonicalUserId = (id) => {
+  const seen = new Set();
+  let current = id;
+  while (state.userIdAliases[current] && !seen.has(current)) {
+    seen.add(current);
+    current = state.userIdAliases[current];
+  }
+  return current;
+};
+const uniqueUsers = (users = state.users) => {
+  const seen = new Set();
+  return users.filter((user) => {
+    const keys = [user.id && `id:${user.id}`, normalizedProfileName(user) && `name:${normalizedProfileName(user)}`].filter(Boolean);
+    if (keys.some((key) => seen.has(key))) return false;
+    keys.forEach((key) => seen.add(key));
+    return true;
+  });
+};
 const memberSessionId = (userId) => `member-total-${userId}`;
 const isMemberSummary = (session) => session?.recordType === "member-summary" || session?.id === memberSessionId(session?.userId);
+
 function canonicalizeProfiles(profiles = state.users) {
-  const groups = new Map(); const invalid = [];
+  const groups = new Map();
+  const invalid = [];
   profiles.forEach((profile) => {
     if (profile?.id && (state.deletedUserIds.has(profile.id) || state.pendingUserDeletes.has(profile.id))) return;
     const name = displayProfileName(profile);
     const nameKey = normalizedProfileName(profile);
-    if (!profile?.id || !name || !nameKey || !DEPARTMENTS.includes(profile.department)) { if (profile?.id) invalid.push(profile.id); return; }
+    if (!profile?.id || !name || !nameKey || !DEPARTMENTS.includes(profile.department)) {
+      if (profile?.id) invalid.push(profile.id);
+      return;
+    }
     if (!groups.has(nameKey)) groups.set(nameKey, []);
     groups.get(nameKey).push({ ...profile, name, nameKey });
   });
   const canonical = [];
-  const score = (user) => state.sessions.filter((session) => session.userId === user.id && !isZeroDurationSession(session)).reduce((sum, session) => sum + durationMs(session), 0);
-  for (const [nameKey, group] of groups) {
-    group.sort((a, b) => score(b) - score(a) || Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) || Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)) || (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0));
-    const winner = { ...group[0], nameKey };
+  const score = (user) => state.sessions
+    .filter((session) => session.userId === user.id && !isZeroDurationSession(session))
+    .reduce((sum, session) => sum + durationMs(session), 0);
+  for (const [, group] of groups) {
+    group.sort((a, b) =>
+      score(b) - score(a) ||
+      Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) ||
+      Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)) ||
+      (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0)
+    );
+    const winner = { ...group[0] };
     canonical.push(winner);
     for (const duplicate of group.slice(1)) {
       state.userIdAliases[duplicate.id] = winner.id;
-      state.deletedUserIds.add(duplicate.id); state.pendingUserDeletes.add(duplicate.id);
+      state.deletedUserIds.add(duplicate.id);
+      state.pendingUserDeletes.add(duplicate.id);
       state.sessions = state.sessions.map((session) => session.userId === duplicate.id ? { ...session, userId: winner.id } : session);
       if (state.currentUserId === duplicate.id) state.currentUserId = winner.id;
       if (state.deviceOwnerId === duplicate.id) state.deviceOwnerId = winner.id;
@@ -92,50 +159,93 @@ function canonicalizeProfiles(profiles = state.users) {
   if (state.deviceOwnerId) state.deviceOwnerId = canonicalUserId(state.deviceOwnerId);
   return state.users;
 }
+
+const sessionStartMs = (session) => {
+  const date = asDate(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
+  return date instanceof Date ? date.getTime() : NaN;
+};
+const asDate = (value) => {
+  try {
+    return value instanceof Date ? value : value?.toDate ? value.toDate() : new Date(value);
+  } catch {
+    return new Date(NaN);
+  }
+};
+const formatTime = (value) => {
+  const date = asDate(value);
+  return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--";
+};
+const durationMs = (session, now = Date.now()) => {
+  const start = sessionStartMs(session);
+  if (isMemberSummary(session)) {
+    const saved = Math.max(0, Number(session.totalMs) || 0);
+    return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start);
+  }
+  const end = session?.endedAt ? asDate(session.endedAt).getTime() : now;
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
+};
+const totalMs = (userId, now = Date.now()) => state.sessions
+  .filter((session) => session.userId === userId)
+  .reduce((sum, session) => sum + durationMs(session, now), 0);
+const localDateKey = (value) => {
+  const date = value instanceof Date ? value : asDate(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+};
+const dayStartMs = (now = Date.now()) => {
+  const date = new Date(now);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+};
+const activeSessionTodayMs = (session, now = Date.now()) => {
+  const start = sessionStartMs(session);
+  return Number.isFinite(start) && !session?.endedAt ? Math.max(0, now - Math.max(start, dayStartMs(now))) : 0;
+};
+const sessionClockMs = (session, now = Date.now()) => (session && !session.endedAt ? activeSessionTodayMs(session, now) : 0);
+const prettyDuration = (ms) => {
+  const safeMs = Number.isFinite(Number(ms)) ? Math.max(0, Number(ms)) : 0;
+  const minutes = Math.floor(safeMs / 60000);
+  return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`;
+};
+const clockDuration = (ms) => {
+  const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+};
+
 function sessionFingerprint(session) {
-  const start = sessionStartMs(session); const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
+  const start = sessionStartMs(session);
+  const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
   const summary = isMemberSummary(session);
   return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? JSON.stringify(session.dailyTotals || {}) : ""}`;
 }
 function deduplicateSessions(sessions) {
-  const seen = new Set(); const result = [];
+  const seen = new Set();
+  const result = [];
   for (const session of sessions) {
     const key = sessionFingerprint(session);
-    if (seen.has(key)) { state.deletedSessionIds.add(session.id); state.pendingSessionDeletes.add(session.id); continue; }
-    seen.add(key); result.push(session);
+    if (seen.has(key)) {
+      state.deletedSessionIds.add(session.id);
+      state.pendingSessionDeletes.add(session.id);
+      continue;
+    }
+    seen.add(key);
+    result.push(session);
   }
   return result;
 }
-const sessionStartMs = (session) => { const date = asDate(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime); return date instanceof Date ? date.getTime() : NaN; };
-const activeSessionsFor = (userId) => userId ? state.sessions.filter((item) => item.userId === userId && !item.endedAt && item.activeSession !== false && item.isInside !== false && Number.isFinite(sessionStartMs(item))).sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b)) : [];
+const activeSessionsFor = (userId) => userId
+  ? state.sessions
+      .filter((item) => item.userId === userId && !item.endedAt && item.activeSession !== false && item.isInside !== false && Number.isFinite(sessionStartMs(item)))
+      .sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b))
+  : [];
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
 const activeSession = () => {
   const session = activeSessionFor(state.currentUserId);
   state.activeSessionId = session?.id || null;
   return session;
 };
-const asDate = (value) => { try { return value instanceof Date ? value : value?.toDate ? value.toDate() : new Date(value); } catch { return new Date(NaN); } };
-const formatTime = (value) => { const date = asDate(value); return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--"; };
-const durationMs = (session, now = Date.now()) => { const start = sessionStartMs(session); if (isMemberSummary(session)) { const saved = Math.max(0, Number(session.totalMs) || 0); return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start); } const end = session?.endedAt ? asDate(session.endedAt).getTime() : now; return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0; };
-const totalMs = (userId, now = Date.now()) => state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => sum + durationMs(session, now), 0);
-const localDateKey = (value) => { const date = value instanceof Date ? value : asDate(value); if (!Number.isFinite(date.getTime())) return ""; return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`; };
-const dayStartMs = (now = Date.now()) => { const date = new Date(now); date.setHours(0, 0, 0, 0); return date.getTime(); };
-const activeSessionTodayMs = (session, now = Date.now()) => { const start = sessionStartMs(session); return Number.isFinite(start) && !session?.endedAt ? Math.max(0, now - Math.max(start, dayStartMs(now))) : 0; };
-const sessionClockMs = (session, now = Date.now()) => (session && !session.endedAt ? activeSessionTodayMs(session, now) : 0);
-const todayTotalMs = (userId, now = Date.now()) => {
-  const todayKey = localDateKey(new Date(now));
-  return state.sessions.filter((session) => session.userId === userId).reduce((sum, session) => {
-    if (isMemberSummary(session)) return sum + Math.max(0, Number(session.dailyTotals?.[todayKey]) || 0) + activeSessionTodayMs(session, now);
-    return localDateKey(session.startedAt) === todayKey ? sum + durationMs(session, now) : sum;
-  }, 0);
-};
-// Tamamlanmış dakikayı erken yukarı yuvarlamamak için Math.floor kullanılır (3. dakikaya geçmeden 2 dakika kalır).
-const prettyDuration = (ms) => {
-  const safeMs = Number.isFinite(Number(ms)) ? Math.max(0, Number(ms)) : 0;
-  const minutes = Math.floor(safeMs / 60000);
-  return `${Math.floor(minutes / 1440)} gün ${Math.floor(minutes / 60) % 24} saat ${minutes % 60} dakika`;
-};
-const clockDuration = (ms) => { const seconds = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0; return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map((part) => String(part).padStart(2, "0")).join(":"); };
 
 function readLocal() {
   try {
@@ -169,11 +279,19 @@ function readLocal() {
     if ((saved.isInside || savedActive?.isInside || savedActive?.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
       !state.sessions.some((session) => session.userId === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
       state.sessions.push({
-        ...savedActive, id: savedActive.id || memberSessionId(savedActiveUserId), userId: savedActiveUserId,
-        startedAt: savedActiveStart, startTime: savedActiveStart, sessionStartTime: savedActiveStart,
+        ...savedActive,
+        id: savedActive.id || memberSessionId(savedActiveUserId),
+        userId: savedActiveUserId,
+        startedAt: savedActiveStart,
+        startTime: savedActiveStart,
+        sessionStartTime: savedActiveStart,
         sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(new Date(savedActiveStart)),
-        recordType: "member-summary", totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
-        dailyTotals: savedActive.dailyTotals || {}, endedAt: null, activeSession: true, isInside: true
+        recordType: "member-summary",
+        totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
+        dailyTotals: savedActive.dailyTotals || {},
+        endedAt: null,
+        activeSession: true,
+        isInside: true
       });
     }
     const owner = state.users.find((user) => user.id === state.deviceOwnerId);
@@ -182,9 +300,13 @@ function readLocal() {
     state.sessions = deduplicateSessions(state.sessions);
     saveLocal();
   } catch {
-    state.users = []; state.sessions = []; state.currentUserId = null; state.activeSessionId = null;
+    state.users = [];
+    state.sessions = [];
+    state.currentUserId = null;
+    state.activeSessionId = null;
   }
 }
+
 function saveLocal() {
   try {
     state.sessions.forEach((session) => {
@@ -200,32 +322,56 @@ function saveLocal() {
     const startTime = active ? sessionStartMs(active) : null;
     state.activeSessionId = active?.id || null;
     const activeSnapshot = active ? {
-      id: active.id, userId: active.userId, recordType: active.recordType || "member-summary",
-      startedAt: startTime, startTime, sessionStartTime: startTime,
-      sessionDate: localDateKey(new Date(startTime)), totalMs: Math.max(0, Number(active.totalMs) || 0),
-      dailyTotals: active.dailyTotals || {}, activeSession: true, isInside: true, endedAt: null
+      id: active.id,
+      userId: active.userId,
+      recordType: active.recordType || "member-summary",
+      startedAt: startTime,
+      startTime,
+      sessionStartTime: startTime,
+      sessionDate: localDateKey(new Date(startTime)),
+      totalMs: Math.max(0, Number(active.totalMs) || 0),
+      dailyTotals: active.dailyTotals || {},
+      activeSession: true,
+      isInside: true,
+      endedAt: null
     } : null;
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      users: state.users, sessions: state.sessions, currentUserId: state.rememberMe ? state.currentUserId : null,
-      rememberMe: state.rememberMe, deviceOwnerId: state.deviceOwnerId, activeSessionId: state.activeSessionId,
-      activeSession: activeSnapshot, isInside: Boolean(active), sessionStartTime: startTime,
+      users: state.users,
+      sessions: state.sessions,
+      currentUserId: state.rememberMe ? state.currentUserId : null,
+      rememberMe: state.rememberMe,
+      deviceOwnerId: state.deviceOwnerId,
+      activeSessionId: state.activeSessionId,
+      activeSession: activeSnapshot,
+      isInside: Boolean(active),
+      sessionStartTime: startTime,
       sessionDate: active ? localDateKey(new Date(startTime)) : "",
-      location: state.location, knownRemoteUserIds: [...state.knownRemoteUserIds], knownRemoteSessionIds: [...state.knownRemoteSessionIds],
-      deletedUserIds: [...state.deletedUserIds], deletedSessionIds: [...state.deletedSessionIds],
-      pendingUserDeletes: [...state.pendingUserDeletes], pendingSessionDeletes: [...state.pendingSessionDeletes],
-      pendingUserWrites: [...state.pendingUserWrites], userIdAliases: state.userIdAliases
+      location: state.location,
+      knownRemoteUserIds: [...state.knownRemoteUserIds],
+      knownRemoteSessionIds: [...state.knownRemoteSessionIds],
+      deletedUserIds: [...state.deletedUserIds],
+      deletedSessionIds: [...state.deletedSessionIds],
+      pendingUserDeletes: [...state.pendingUserDeletes],
+      pendingSessionDeletes: [...state.pendingSessionDeletes],
+      pendingUserWrites: [...state.pendingUserWrites],
+      userIdAliases: state.userIdAliases
     }));
+  } catch (error) {
+    console.warn("Yerel kayıt yapılamadı; Firestore bağlantısı kullanılacak.", error);
   }
-  catch (error) { console.warn("Yerel kayıt yapılamadı; Firestore bağlantısı kullanılacak.", error); }
 }
+
 function mergeRemoteUsers(remoteUsers) {
   const remoteIds = new Set(remoteUsers.map((user) => user.id));
   state.knownRemoteUserIds.forEach((id) => {
     if (remoteIds.has(id)) return;
     const local = state.users.find((user) => user.id === id);
     if (!local) return;
-    if ((id === state.currentUserId || id === state.deviceOwnerId) && !isNamedTestProfile(local) && DEPARTMENTS.includes(local.department) && normalizedProfileName(local)) state.pendingUserWrites.add(id);
-    else state.deletedUserIds.add(id);
+    if ((id === state.currentUserId || id === state.deviceOwnerId) && !isNamedTestProfile(local) && DEPARTMENTS.includes(local.department) && normalizedProfileName(local)) {
+      state.pendingUserWrites.add(id);
+    } else {
+      state.deletedUserIds.add(id);
+    }
   });
   remoteIds.forEach((id) => state.knownRemoteUserIds.add(id));
   const localProfiles = [...state.users];
@@ -235,11 +381,15 @@ function mergeRemoteUsers(remoteUsers) {
   canonicalizeProfiles(remoteUsers);
   state.users = state.users.map((remote) => {
     const key = normalizedProfileName(remote);
-    const localMatches = localProfiles.filter((user) => normalizedProfileName(user) === key).sort((a, b) => Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) || Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)));
+    const localMatches = localProfiles
+      .filter((user) => normalizedProfileName(user) === key)
+      .sort((a, b) => Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) || Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)));
     const local = localMatches[0];
     if (local && local.id !== remote.id) {
       state.userIdAliases[local.id] = remote.id;
-      state.deletedUserIds.add(local.id); state.pendingUserDeletes.add(local.id); state.pendingUserWrites.delete(local.id);
+      state.deletedUserIds.add(local.id);
+      state.pendingUserDeletes.add(local.id);
+      state.pendingUserWrites.delete(local.id);
       if (state.currentUserId === local.id) state.currentUserId = remote.id;
       if (state.deviceOwnerId === local.id) state.deviceOwnerId = remote.id;
       state.sessions = state.sessions.map((session) => session.userId === local.id ? { ...session, userId: remote.id } : session);
@@ -248,7 +398,9 @@ function mergeRemoteUsers(remoteUsers) {
   });
   state.sessions.filter((session) => oldSessionOwners.has(session.id) && oldSessionOwners.get(session.id) !== session.userId).forEach((session) => saveSession(session));
   const remoteCanonicalIds = new Set(state.users.map((user) => user.id));
-  const cleanedRemote = state.users.filter((user) => !state.deletedUserIds.has(user.id) && !state.pendingUserDeletes.has(user.id)).map((user) => { const cleaned = { ...user }; delete cleaned.email; delete cleaned.emailKey; return cleaned; });
+  const cleanedRemote = state.users
+    .filter((user) => !state.deletedUserIds.has(user.id) && !state.pendingUserDeletes.has(user.id))
+    .map((user) => { const cleaned = { ...user }; delete cleaned.email; delete cleaned.emailKey; return cleaned; });
   const localOnly = localCandidates.filter((user) => !remoteCanonicalIds.has(user.id) && !state.pendingUserDeletes.has(user.id));
   state.users = [...cleanedRemote, ...localOnly];
   canonicalizeProfiles();
@@ -256,6 +408,7 @@ function mergeRemoteUsers(remoteUsers) {
   localOnly.filter((user) => state.pendingUserWrites.has(user.id) && !state.pendingUserDeletes.has(user.id)).forEach((user) => saveUser(user));
   remoteUsers.filter((user) => user.email || user.emailKey).filter((user) => !state.deletedUserIds.has(user.id)).forEach((user) => saveUser(user));
 }
+
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
   if (typeof value === "number") return value;
@@ -304,20 +457,28 @@ function mergeRemoteSessions(remoteSessions) {
     if (isMemberSummary(local) && isMemberSummary(remote)) {
       const localTotal = Math.max(0, Number(local.totalMs) || 0);
       const remoteTotal = Math.max(0, Number(remote.totalMs) || 0);
-      if (localTotal > remoteTotal) {
-        const mergedDailyTotals = { ...(remote.dailyTotals || {}) };
-        for (const [day, value] of Object.entries(local.dailyTotals || {})) {
-          mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
-        }
+      const mergedDailyTotals = { ...(remote.dailyTotals || {}) };
+      for (const [day, value] of Object.entries(local.dailyTotals || {})) {
+        mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
+      }
+
+      if (localTotal >= remoteTotal) {
         const winner = {
           ...remote,
           ...local,
           totalMs: localTotal,
           dailyTotals: mergedDailyTotals
         };
-        sessionsToSync.push(winner);
+        if (localTotal > remoteTotal) sessionsToSync.push(winner);
         return winner;
       }
+
+      return {
+        ...local,
+        ...remote,
+        totalMs: remoteTotal,
+        dailyTotals: mergedDailyTotals
+      };
     }
 
     return { ...local, ...remote };
@@ -347,16 +508,34 @@ function mergeRemoteSessions(remoteSessions) {
 }
 
 function enqueueWrite(operation) {
-  state.writeQueue = state.writeQueue.then(operation).catch((error) => { console.warn("Firestore eşitlemesi ertelendi; yerel kayıt korunuyor.", error); setSync("offline", "Cihazda kayıtlı"); return false; });
+  state.writeQueue = state.writeQueue.then(operation).catch((error) => {
+    console.warn("Firestore eşitlemesi ertelendi; yerel kayıt korunuyor.", error);
+    setSync("offline", "Cihazda kayıtlı");
+    return false;
+  });
   return state.writeQueue;
 }
-function setSync(kind, text) { const el = $("syncStatus"); el.className = `cloud-status ${kind || ""}`; el.lastElementChild.textContent = text; }
-function toast(message, error = false) { const el = $("toast"); el.textContent = message; el.className = `toast show${error ? " error" : ""}`; clearTimeout(state.toastHandle); state.toastHandle = setTimeout(() => { el.className = "toast"; }, 2800); }
+function setSync(kind, text) {
+  const el = $("syncStatus");
+  el.className = `cloud-status ${kind || ""}`;
+  el.lastElementChild.textContent = text;
+}
+function toast(message, error = false) {
+  const el = $("toast");
+  el.textContent = message;
+  el.className = `toast show${error ? " error" : ""}`;
+  clearTimeout(state.toastHandle);
+  state.toastHandle = setTimeout(() => { el.className = "toast"; }, 2800);
+}
 
 async function connectFirebase() {
   if (!firebaseConfig.apiKey || !firebaseConfig.projectId || !firebaseConfig.appId) {
-    state.firebaseConnecting = false; state.usersSnapshotReady = true; state.sessionsSnapshotReady = true; state.locationReady = true;
+    state.firebaseConnecting = false;
+    state.usersSnapshotReady = true;
+    state.sessionsSnapshotReady = true;
+    state.locationReady = true;
     setSync("offline", "Yerel önizleme");
+    void tryAutoStartSessionOnVisit();
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
     return;
   }
@@ -377,7 +556,9 @@ async function connectFirebase() {
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "users"), orderBy("name")), (snapshot) => {
       try {
         mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-        state.usersSnapshotReady = true; refreshAfterRemoteSnapshot();
+        state.usersSnapshotReady = true;
+        refreshAfterRemoteSnapshot();
+        void tryAutoStartSessionOnVisit();
         void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       } catch (error) {
         console.error("Firestore user snapshot failed:", error);
@@ -385,25 +566,41 @@ async function connectFirebase() {
         void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       }
     }, (error) => {
-      console.error(error); state.usersSnapshotReady = true; setSync("error", "Firestore erişim hatası");
+      console.error(error);
+      state.usersSnapshotReady = true;
+      setSync("error", "Firestore erişim hatası");
       void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
     });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
       try {
         mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-        state.sessionsSnapshotReady = true; state.firebaseConnecting = false; refreshAfterRemoteSnapshot();
+        state.sessionsSnapshotReady = true;
+        state.firebaseConnecting = false;
+        refreshAfterRemoteSnapshot();
+        void tryAutoStartSessionOnVisit();
         void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
-      } catch (error) { console.error("Firestore session snapshot failed:", error); }
+      } catch (error) {
+        console.error("Firestore session snapshot failed:", error);
+      }
     }, (error) => {
-      console.error(error); state.sessionsSnapshotReady = true; state.firebaseConnecting = false; setSync("error", "Firestore erişim hatası");
+      console.error(error);
+      state.sessionsSnapshotReady = true;
+      state.firebaseConnecting = false;
+      setSync("error", "Firestore erişim hatası");
       void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
     });
     const locationRef = dbSdk.doc(state.db, "teams", TEAM_ID, "settings", "location");
     dbSdk.onSnapshot(locationRef, (snapshot) => {
       try {
-        if (snapshot.exists()) { state.location = snapshot.data(); saveLocal(); render(); }
-        else if (state.location) saveLocation(state.location, false);
+        if (snapshot.exists()) {
+          state.location = snapshot.data();
+          saveLocal();
+          render();
+        } else if (state.location) {
+          saveLocation(state.location, false);
+        }
         state.locationReady = true;
+        void tryAutoStartSessionOnVisit();
         void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       } catch (failure) {
         console.error("Workshop location listener failed:", failure);
@@ -417,23 +614,53 @@ async function connectFirebase() {
     });
   } catch (error) {
     console.warn("Firebase bağlantısı yok; yerel kayıt kullanılacak.", error);
-    state.firebaseReady = false; state.firebaseConnecting = false; state.usersSnapshotReady = true; state.sessionsSnapshotReady = true; state.locationReady = true;
+    state.firebaseReady = false;
+    state.firebaseConnecting = false;
+    state.usersSnapshotReady = true;
+    state.sessionsSnapshotReady = true;
+    state.locationReady = true;
     setSync("offline", "Cihazda kayıtlı");
+    void tryAutoStartSessionOnVisit();
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
   }
 }
+
 function reconcileCurrentUser() {
   if (state.currentUserId && !state.users.some((user) => user.id === state.currentUserId) && state.firebaseReady) {
-    if (state.users.length) { state.currentUserId = null; state.activeSessionId = null; saveLocal(); }
+    if (state.users.length) {
+      state.currentUserId = null;
+      state.activeSessionId = null;
+      saveLocal();
+    }
   }
   if (state.currentUserId) activeSession();
 }
 function dbCollection(type) { return state.firestore.collection(state.db, "teams", TEAM_ID, type); }
 function saveUser(user) {
-  if (!state.firebaseReady) { state.pendingUserWrites.add(user.id); saveLocal(); return Promise.resolve(false); }
+  if (!state.firebaseReady) {
+    state.pendingUserWrites.add(user.id);
+    saveLocal();
+    return Promise.resolve(false);
+  }
   const { doc, setDoc } = state.firestore;
-  return enqueueWrite(() => setDoc(doc(dbCollection("users"), user.id), { name: user.name, nameKey: user.nameKey, email: state.firestore.deleteField(), emailKey: state.firestore.deleteField(), deviceId: user.deviceId || "", department: user.department, pinHash: user.pinHash, createdAt: user.createdAt }, { merge: true }).then(() => true)).then((saved) => { if (saved) state.pendingUserWrites.delete(user.id); saveLocal(); return saved; });
+  return enqueueWrite(() =>
+    setDoc(doc(dbCollection("users"), user.id), {
+      name: user.name,
+      nameKey: user.nameKey,
+      email: state.firestore.deleteField(),
+      emailKey: state.firestore.deleteField(),
+      deviceId: user.deviceId || "",
+      department: user.department,
+      pinHash: user.pinHash,
+      createdAt: user.createdAt
+    }, { merge: true }).then(() => true)
+  ).then((saved) => {
+    if (saved) state.pendingUserWrites.delete(user.id);
+    saveLocal();
+    return saved;
+  });
 }
+
 function saveSession(session) {
   if (!session?.id || !session.userId) return Promise.resolve(false);
   if (!state.firebaseReady) {
@@ -493,40 +720,75 @@ function isNamedTestProfile(user) {
   return name.includes("sülo") || /(^|[^a-z0-9])(test|deneme)(?=$|[^a-z0-9])/.test(name);
 }
 function refreshAfterRemoteSnapshot() {
-  reconcileCurrentUser(); render();
-}
-async function cleanupZeroDurationRecords() {
-  return false;
+  reconcileCurrentUser();
+  render();
 }
 function saveLocation(location, notify = true) {
-  state.location = location; state.locationReady = true; saveLocal(); render();
+  state.location = location;
+  state.locationReady = true;
+  saveLocal();
+  render();
+  void tryAutoStartSessionOnVisit();
   if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
-  if (!state.firebaseReady) { if (notify) toast("Atölye konumu bu cihazda kaydedildi."); return Promise.resolve(); }
+  if (!state.firebaseReady) {
+    if (notify) toast("Atölye konumu bu cihazda kaydedildi.");
+    return Promise.resolve();
+  }
   const { doc, setDoc } = state.firestore;
-  return setDoc(doc(state.db, "teams", TEAM_ID, "settings", "location"), location, { merge: true }).then(() => { if (notify) toast("Atölye konumu Firestore'a kaydedildi."); }).catch((error) => { console.error("Konum ayarı kaydedilemedi", error); setSync("error", "Konum eşitlenemedi"); if (notify) toast("Konum bu cihazda kaydedildi; Firestore eşitlemesi başarısız oldu.", true); });
+  return setDoc(doc(state.db, "teams", TEAM_ID, "settings", "location"), location, { merge: true })
+    .then(() => { if (notify) toast("Atölye konumu Firestore'a kaydedildi."); })
+    .catch((error) => {
+      console.error("Konum ayarı kaydedilemedi", error);
+      setSync("error", "Konum eşitlenemedi");
+      if (notify) toast("Konum bu cihazda kaydedildi; Firestore eşitlemesi başarısız oldu.", true);
+    });
 }
 
 async function hashPin(pin) {
-  if (crypto?.subtle) { const bytes = new TextEncoder().encode(`${TEAM_ID}:${pin}`); const digest = await crypto.subtle.digest("SHA-256", bytes); return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join(""); }
-  let hash = 2166136261; for (const char of `${TEAM_ID}:${pin}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619); return `local-${(hash >>> 0).toString(16)}`;
+  if (crypto?.subtle) {
+    const bytes = new TextEncoder().encode(`${TEAM_ID}:${pin}`);
+    const digest = await crypto.subtle.digest("SHA-256", bytes);
+    return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+  let hash = 2166136261;
+  for (const char of `${TEAM_ID}:${pin}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+  return `local-${(hash >>> 0).toString(16)}`;
 }
 function switchMode(mode) {
-  state.authMode = mode; const isRegister = mode === "register";
+  state.authMode = mode;
+  const isRegister = mode === "register";
   $("authTitle").innerHTML = isRegister ? "Takıma hoş geldin<span>.</span>" : "Tekrar hoş geldin<span>.</span>";
   $("authDescription").textContent = isRegister ? "Atölye takibini başlatmak için bilgilerini gir." : "Hesabına devam etmek için adını ve 4 haneli PIN'ini gir.";
-  $("nameLabel").hidden = false; $("fullName").hidden = false; $("nameLabel").textContent = isRegister ? "Ad Soyad" : "Kayıtlı Ad Soyad"; $("fullName").placeholder = isRegister ? "Örn. Deniz Yılmaz" : "Kayıtta kullandığın ad soyad"; $("departmentLabel").hidden = !isRegister; $("department").hidden = !isRegister;
+  $("nameLabel").hidden = false;
+  $("fullName").hidden = false;
+  $("nameLabel").textContent = isRegister ? "Ad Soyad" : "Kayıtlı Ad Soyad";
+  $("fullName").placeholder = isRegister ? "Örn. Deniz Yılmaz" : "Kayıtta kullandığın ad soyad";
+  $("departmentLabel").hidden = !isRegister;
+  $("department").hidden = !isRegister;
   $("pinHint").textContent = isRegister ? "PIN'in bu cihazda hatırlanır." : "Kayıtlı adını ve 4 haneli PIN'ini kullan.";
   $("authSubmit").innerHTML = isRegister ? 'Hesap oluştur <span>→</span>' : 'Giriş yap <span>→</span>';
-  $("rememberRow").hidden = isRegister; $("rememberMe").checked = isRegister ? true : state.rememberMe; $("pinRecoveryButton").hidden = isRegister; $("pinRecoveryBox").hidden = true; $("pinRecoveryMessage").hidden = true; $("pinRecoveryMessage").textContent = "";
-  document.querySelectorAll(".auth-tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.mode === mode)); $("formError").textContent = "";
+  $("rememberRow").hidden = isRegister;
+  $("rememberMe").checked = isRegister ? true : state.rememberMe;
+  $("pinRecoveryButton").hidden = isRegister;
+  $("pinRecoveryBox").hidden = true;
+  $("pinRecoveryMessage").hidden = true;
+  $("pinRecoveryMessage").textContent = "";
+  document.querySelectorAll(".auth-tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.mode === mode));
+  $("formError").textContent = "";
 }
-function openAuth(mode = "register", canClose = false) { switchMode(mode); $("modalClose").hidden = !canClose; $("authModal").hidden = false; setTimeout(() => $(mode === "register" ? "fullName" : "pin").focus(), 50); }
+function openAuth(mode = "register", canClose = false) {
+  switchMode(mode);
+  $("modalClose").hidden = !canClose;
+  $("authModal").hidden = false;
+  setTimeout(() => $(mode === "register" ? "fullName" : "pin").focus(), 50);
+}
 function closeAuth() { if (currentUser()) $("authModal").hidden = true; }
 async function findRemoteDuplicate(field, value) {
   if (!state.firebaseReady || !value) return null;
   const { collection, query, where, getDocs } = state.firestore;
   const result = await getDocs(query(collection(state.db, "teams", TEAM_ID, "users"), where(field, "==", value)));
-  const item = result.docs[0]; return item ? { id: item.id, ...item.data() } : null;
+  const item = result.docs[0];
+  return item ? { id: item.id, ...item.data() } : null;
 }
 async function findRemoteUsersByName(nameKey) {
   if (!state.firebaseReady || !nameKey) return [];
@@ -537,7 +799,16 @@ async function findRemoteUsersByName(nameKey) {
   return matches;
 }
 async function findRemoteUserByName(nameKey) { return (await findRemoteUsersByName(nameKey))[0] || null; }
-function profileData(user) { return { name: user.name, nameKey: normalizeName(user.nameKey || user.name), deviceId: user.deviceId || "", department: user.department, pinHash: user.pinHash || "", createdAt: user.createdAt || new Date().toISOString() }; }
+function profileData(user) {
+  return {
+    name: user.name,
+    nameKey: normalizeName(user.nameKey || user.name),
+    deviceId: user.deviceId || "",
+    department: user.department,
+    pinHash: user.pinHash || "",
+    createdAt: user.createdAt || new Date().toISOString()
+  };
+}
 async function createUserIfAbsent(user) {
   if (!state.firebaseReady) throw new Error("FIRESTORE_UNAVAILABLE");
   const { doc, runTransaction } = state.firestore;
@@ -551,6 +822,7 @@ async function createUserIfAbsent(user) {
   if (result.created) state.knownRemoteUserIds.add(user.id);
   return result;
 }
+
 async function afterAuthenticatedSessionStart(user) {
   state.qrResultMessage = "";
   saveLocal();
@@ -559,10 +831,9 @@ async function afterAuthenticatedSessionStart(user) {
     await toggleQRSession().catch((error) => console.error("QR session start failed:", error));
     return;
   }
-  // Hesaba girildiğinde veya mevcut konum atölye/ev sınırındaysa otomatik oturum başlat.
-  if (!activeSessionFor(user.id) && state.location) {
-    const allowed = await checkLocation();
-    if (allowed) {
+  if (!activeSessionFor(user.id) && state.locationReady && state.location) {
+    const allowed = await checkLocation({ silent: true });
+    if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
       state.activeSessionId = session.id;
@@ -573,64 +844,151 @@ async function afterAuthenticatedSessionStart(user) {
     }
   }
 }
+
+async function tryAutoStartSessionOnVisit() {
+  if (state.qrEntryPending || state.autoStartBusy || state.checkBusy) return;
+  if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady))) return;
+  if (!state.locationReady || !state.location) return;
+  const user = currentUser();
+  if (!user || activeSessionFor(user.id)) return;
+
+  state.autoStartBusy = true;
+  try {
+    const allowed = await checkLocation({ silent: true });
+    if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
+      const startedAt = Date.now();
+      const session = startMemberSession(user, startedAt);
+      state.activeSessionId = session.id;
+      saveLocal();
+      render();
+      const saved = await saveSession(session);
+      toast(saved === false ? "Oturumun başlatıldı; süre cihazda korundu." : "Atölye oturumun başlatıldı.");
+    }
+  } catch (error) {
+    console.warn("Otomatik oturum başlatılamadı:", error);
+  } finally {
+    state.autoStartBusy = false;
+  }
+}
+
 function useExistingUser(user) {
   const index = state.users.findIndex((item) => item.id === user.id);
   if (index < 0) state.users.push(user); else state.users[index] = user;
-  state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = state.deviceOwnerId || user.id; closeLeftoverSessionOnLogin(user); state.activeSessionId = activeSessionFor(user.id)?.id || null; saveLocal();
-  toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`); $("authModal").hidden = true; $("authForm").reset(); render();
+  state.currentUserId = user.id;
+  state.rememberMe = true;
+  $("rememberMe").checked = true;
+  state.deviceOwnerId = state.deviceOwnerId || user.id;
+  closeLeftoverSessionOnLogin(user);
+  state.activeSessionId = activeSessionFor(user.id)?.id || null;
+  saveLocal();
+  toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
+  $("authModal").hidden = true;
+  $("authForm").reset();
+  render();
   void afterAuthenticatedSessionStart(user);
 }
 async function resetPin() {
-  const name = cleanDisplayName($("resetName").value); const nameKey = normalizeName(name); const department = $("resetDepartment").value; const newPin = $("resetPin").value.trim();
+  const name = cleanDisplayName($("resetName").value);
+  const nameKey = normalizeName(name);
+  const department = $("resetDepartment").value;
+  const newPin = $("resetPin").value.trim();
   $("pinRecoveryMessage").hidden = false;
-  if (name.length < 3 || !DEPARTMENTS.includes(department) || !/^\d{4}$/.test(newPin)) { $("pinRecoveryMessage").textContent = "Adını, kayıtlı birimini ve yeni 4 haneli PIN'ini doğru gir."; return; }
+  if (name.length < 3 || !DEPARTMENTS.includes(department) || !/^\d{4}$/.test(newPin)) {
+    $("pinRecoveryMessage").textContent = "Adını, kayıtlı birimini ve yeni 4 haneli PIN'ini doğru gir.";
+    return;
+  }
   try {
     let user = state.users.find((item) => normalizedProfileName(item) === nameKey && item.department === department);
-    if (!user && state.firebaseReady) { const remoteUser = await findRemoteUserByName(nameKey); if (remoteUser?.department === department) user = remoteUser; }
-    if (!user) { $("pinRecoveryMessage").textContent = !state.firebaseReady ? "Bu cihazda bu profil bulunamadı. Başka cihazdaki hesabı bulmak ve PIN'i eşitlemek için internet bağlantısını aç." : "Bu ad ve birimle eşleşen kayıt bulunamadı. Bilgilerini kontrol et veya takım yöneticine ulaş."; return; }
+    if (!user && state.firebaseReady) {
+      const remoteUser = await findRemoteUserByName(nameKey);
+      if (remoteUser?.department === department) user = remoteUser;
+    }
+    if (!user) {
+      $("pinRecoveryMessage").textContent = !state.firebaseReady
+        ? "Bu cihazda bu profil bulunamadı. Başka cihazdaki hesabı bulmak ve PIN'i eşitlemek için internet bağlantısını aç."
+        : "Bu ad ve birimle eşleşen kayıt bulunamadı. Bilgilerini kontrol et veya takım yöneticine ulaş.";
+      return;
+    }
     user.pinHash = await hashPin(newPin);
-    const index = state.users.findIndex((item) => item.id === user.id); if (index < 0) state.users.push(user); else state.users[index] = user;
+    const index = state.users.findIndex((item) => item.id === user.id);
+    if (index < 0) state.users.push(user); else state.users[index] = user;
     if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
-    saveLocal(); const savedToCloud = await saveUser(user);
-    $("pinRecoveryMessage").textContent = savedToCloud === false ? "PIN bu cihazda güncellendi. Farklı cihazlarda da kullanabilmek için internet bağlantısı gerekir; bağlantı geldiğinde tekrar dene." : "PIN güncellendi. Giriş ekranında kayıtlı adın ve yeni PIN'inle devam edebilirsin.";
-    $("resetPin").value = ""; $("fullName").value = user.name;
-  } catch (error) { console.warn("PIN güncellenemedi.", error); $("pinRecoveryMessage").textContent = "PIN güncellenemedi. Bağlantını kontrol et ve tekrar dene."; }
+    saveLocal();
+    const savedToCloud = await saveUser(user);
+    $("pinRecoveryMessage").textContent = savedToCloud === false
+      ? "PIN bu cihazda güncellendi. Farklı cihazlarda da kullanabilmek için internet bağlantısı gerekir; bağlantı geldiğinde tekrar dene."
+      : "PIN güncellendi. Giriş ekranında kayıtlı adın ve yeni PIN'inle devam edebilirsin.";
+    $("resetPin").value = "";
+    $("fullName").value = user.name;
+  } catch (error) {
+    console.warn("PIN güncellenemedi.", error);
+    $("pinRecoveryMessage").textContent = "PIN güncellenemedi. Bağlantını kontrol et ve tekrar dene.";
+  }
 }
 async function handleAuth(event) {
-  event.preventDefault(); const pin = $("pin").value.trim(); const errorEl = $("formError"); errorEl.textContent = "";
-  if (!/^\d{4}$/.test(pin)) { errorEl.textContent = "PIN 4 rakamdan oluşmalı."; return; }
-  const button = $("authSubmit"); button.disabled = true;
+  event.preventDefault();
+  const pin = $("pin").value.trim();
+  const errorEl = $("formError");
+  errorEl.textContent = "";
+  if (!/^\d{4}$/.test(pin)) {
+    errorEl.textContent = "PIN 4 rakamdan oluşmalı.";
+    return;
+  }
+  const button = $("authSubmit");
+  button.disabled = true;
   let authenticatedUser = null;
   try {
     const pinHash = await hashPin(pin);
     if (state.authMode === "register") {
-      const name = cleanDisplayName($("fullName").value); const nameKey = normalizeName(name); const department = $("department").value;
+      const name = cleanDisplayName($("fullName").value);
+      const nameKey = normalizeName(name);
+      const department = $("department").value;
       if (name.length < 3) { errorEl.textContent = "Lütfen adını ve soyadını yaz."; return; }
       if (!DEPARTMENTS.includes(department)) { errorEl.textContent = "Lütfen geçerli bir birim seç."; return; }
       if (!state.firebaseReady) { errorEl.textContent = "Yeni hesap Firestore'a kaydedilemedi. İnternet bağlantısını kontrol edip yeniden dene."; return; }
       const duplicate = state.users.find((user) => normalizedProfileName(user) === nameKey);
       if (duplicate) {
         if (duplicate.pinHash && duplicate.pinHash === pinHash) { useExistingUser(duplicate); return; }
-        errorEl.textContent = "Bu isim zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile."; switchMode("login"); $("fullName").value = duplicate.name; return;
+        errorEl.textContent = "Bu isim zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile.";
+        switchMode("login");
+        $("fullName").value = duplicate.name;
+        return;
       }
-      if (state.deviceOwnerId) { errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç."; return; }
-      if (state.firebaseReady) {
-        const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
-        if (remoteNameMatches.length) {
-          const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
-          if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
-          errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile."; switchMode("login"); $("fullName").value = remoteNameMatch.name; return;
-        }
-        if (remoteDeviceMatch) { errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap."; return; }
+      if (state.deviceOwnerId) {
+        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç.";
+        return;
+      }
+      const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
+      if (remoteNameMatches.length) {
+        const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
+        if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
+        errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile.";
+        switchMode("login");
+        $("fullName").value = remoteNameMatch.name;
+        return;
+      }
+      if (remoteDeviceMatch) {
+        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap.";
+        return;
       }
       const user = { id: stableUserDocumentId(nameKey), name, nameKey, deviceId: state.deviceId, department, pinHash, createdAt: new Date().toISOString() };
       const creation = await createUserIfAbsent(user);
       if (!creation.created) {
         const existing = creation.user;
         if (existing.pinHash && existing.pinHash === pinHash) { useExistingUser(existing); return; }
-        errorEl.textContent = "Bu ad için hesap zaten oluşturuldu. Yeni belge açılmadı; Giriş yap veya PIN'imi Unuttum seçeneğini kullan."; switchMode("login"); $("fullName").value = existing.name || name; return;
+        errorEl.textContent = "Bu ad için hesap zaten oluşturuldu. Yeni belge açılmadı; Giriş yap veya PIN'imi Unuttum seçeneğini kullan.";
+        switchMode("login");
+        $("fullName").value = existing.name || name;
+        return;
       }
-      state.users.push(user); state.currentUserId = user.id; state.rememberMe = true; $("rememberMe").checked = true; state.deviceOwnerId = user.id; state.activeSessionId = null; saveLocal(); toast(`Hoş geldin, ${name.split(" ")[0]}!`);
+      state.users.push(user);
+      state.currentUserId = user.id;
+      state.rememberMe = true;
+      $("rememberMe").checked = true;
+      state.deviceOwnerId = user.id;
+      state.activeSessionId = null;
+      saveLocal();
+      toast(`Hoş geldin, ${name.split(" ")[0]}!`);
       authenticatedUser = user;
     } else {
       const loginKey = normalizeName($("fullName").value);
@@ -641,45 +999,80 @@ async function handleAuth(event) {
         if (matchingPin) account = matchingPin;
         else if (!account) account = remoteAccounts[0] || null;
       }
-      if (!account) { errorEl.textContent = !state.firebaseReady ? "Bu cihazda bu adla kayıt bulunamadı. İnternet bağlantısını açıp tekrar dene." : "Bu adla kayıt bulunamadı. Adını kontrol et veya Yeni kayıt sekmesini kullan."; return; }
-      if (!account.pinHash) { errorEl.textContent = "Bu hesabın PIN'i henüz ayarlanmamış. PIN'imi Unuttum seçeneğiyle yeni PIN belirle."; return; }
-      if (account.pinHash !== pinHash) { errorEl.textContent = "PIN hatalı. PIN'ini kontrol et veya PIN'imi Unuttum seçeneğini kullan."; return; }
+      if (!account) {
+        errorEl.textContent = !state.firebaseReady
+          ? "Bu cihazda bu adla kayıt bulunamadı. İnternet bağlantısını açıp tekrar dene."
+          : "Bu adla kayıt bulunamadı. Adını kontrol et veya Yeni kayıt sekmesini kullan.";
+        return;
+      }
+      if (!account.pinHash) {
+        errorEl.textContent = "Bu hesabın PIN'i henüz ayarlanmamış. PIN'imi Unuttum seçeneğiyle yeni PIN belirle.";
+        return;
+      }
+      if (account.pinHash !== pinHash) {
+        errorEl.textContent = "PIN hatalı. PIN'ini kontrol et veya PIN'imi Unuttum seçeneğini kullan.";
+        return;
+      }
       const user = account;
       if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
-      state.rememberMe = $("rememberMe").checked; state.currentUserId = user.id; if (!state.deviceOwnerId) state.deviceOwnerId = user.id; closeLeftoverSessionOnLogin(user); state.activeSessionId = activeSessionFor(user.id)?.id || null; saveLocal(); toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
+      state.rememberMe = $("rememberMe").checked;
+      state.currentUserId = user.id;
+      if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
+      closeLeftoverSessionOnLogin(user);
+      state.activeSessionId = activeSessionFor(user.id)?.id || null;
+      saveLocal();
+      toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
       authenticatedUser = user;
     }
-    $("authModal").hidden = true; $("authForm").reset(); render();
+    $("authModal").hidden = true;
+    $("authForm").reset();
+    render();
     if (authenticatedUser) void afterAuthenticatedSessionStart(authenticatedUser);
   } catch (error) {
     console.error(error);
     errorEl.textContent = state.authMode === "register"
       ? "Kayıt Firestore'a yazılamadı. İnternet bağlantısını kontrol et; hesap oluşturulmadı, yeniden deneyebilirsin."
       : "Giriş doğrulanamadı. Bağlantını kontrol edip yeniden dene.";
+  } finally {
+    button.disabled = false;
   }
-  finally { button.disabled = false; }
 }
 
-function distanceMeters(lat1, lon1, lat2, lon2) { const rad = (n) => n * Math.PI / 180; const dLat = rad(lat2 - lat1); const dLon = rad(lon2 - lon1); const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2; return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)); }
+function distanceMeters(lat1, lon1, lat2, lon2) {
+  const rad = (n) => n * Math.PI / 180;
+  const dLat = rad(lat2 - lat1);
+  const dLon = rad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 function setWorkshopLocation() {
   const user = currentUser();
   if (!canManageWorkshopLocation(user)) { toast("Atölye konumunu yalnızca Esma güncelleyebilir.", true); return; }
   if (!navigator.geolocation) { toast("Bu tarayıcı konum bilgisini desteklemiyor.", true); return; }
-  const button = $("setLocationButton"); button.disabled = true; button.textContent = "Konum alınıyor…";
+  const button = $("setLocationButton");
+  button.disabled = true;
+  button.textContent = "Konum alınıyor…";
   navigator.geolocation.getCurrentPosition((position) => {
     if (state.currentUserId !== user.id || !canManageWorkshopLocation()) { button.disabled = false; render(); return; }
-    saveLocation({ latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy: Math.round(position.coords.accuracy), updatedAt: new Date().toISOString() });
+    saveLocation({
+      latitude: position.coords.latitude,
+      longitude: position.coords.longitude,
+      accuracy: Math.round(position.coords.accuracy),
+      updatedAt: new Date().toISOString()
+    });
     button.disabled = false;
   }, (error) => {
-    button.disabled = false; button.textContent = "Şu Anki Konumumu Atölye Olarak Ayarla";
+    button.disabled = false;
+    button.textContent = "Şu Anki Konumumu Atölye Olarak Ayarla";
     const message = error.code === error.PERMISSION_DENIED ? "Konum izni verilmedi. Tarayıcı ayarlarından konum iznini aç." : "GPS konumu alınamadı. HTTPS bağlantısı ve cihaz konumunu kontrol et.";
     toast(message, true);
   }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
 }
-async function checkLocation() {
+
+async function checkLocation({ silent = false } = {}) {
   if (!KONUM_KONTROLU_AKTIF) return true;
   if (!state.locationReady) {
-    toast("Atölye konum ayarları yükleniyor. Yükleme tamamlanınca tekrar dene.", true);
+    if (!silent) toast("Atölye konum ayarları yükleniyor. Yükleme tamamlanınca tekrar dene.", true);
     return false;
   }
 
@@ -687,7 +1080,7 @@ async function checkLocation() {
   const longitude = Number(state.location?.longitude);
   if (!state.location || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
       latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
-    toast("Atölye konumu ayarlı değil. Yönetici atölye GPS konumunu kaydetmeden giriş yapılamaz.", true);
+    if (!silent) toast("Atölye konumu ayarlı değil. Yönetici atölye GPS konumunu kaydetmeden giriş yapılamaz.", true);
     return false;
   }
 
@@ -701,7 +1094,7 @@ async function checkLocation() {
 
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
     if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
-      toast(`Atölye sınırının dışındasın (${Math.round(distance)} m). Giriş engellendi.`, true);
+      if (!silent) toast(`Atölye sınırının dışındasın (${Math.round(distance)} m). Giriş engellendi.`, true);
       return false;
     }
 
@@ -709,7 +1102,7 @@ async function checkLocation() {
     state.outsideLocationSamples = 0;
     return true;
   } catch (error) {
-    toast(`${error?.message || "Konum alınamadı."} Konum doğrulanmadan giriş yapılamaz.`, true);
+    if (!silent) toast(`${error?.message || "Konum alınamadı."} Konum doğrulanmadan giriş yapılamaz.`, true);
     return false;
   }
 }
@@ -718,27 +1111,16 @@ function getDevicePosition() {
   return new Promise((resolve, reject) => {
     try {
       if (!navigator.geolocation) { reject(new Error("Bu cihaz konum bilgisini desteklemiyor.")); return; }
-      navigator.geolocation.getCurrentPosition(resolve, (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")), { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 });
-    } catch (error) { reject(error); }
+      navigator.geolocation.getCurrentPosition(
+        resolve,
+        (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
+        { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 }
+      );
+    } catch (error) {
+      reject(error);
+    }
   });
 }
-function preflightQrLocation() {
-  if (state.qrPositionPromise || !state.locationReady || !state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return;
-  state.qrPositionPromise = getDevicePosition().then((position) => ({ position })).catch((error) => ({ error }));
-}
-function waitForWorkshopLocationReady(maxWaitMs = 1500) {
-  if (state.locationReady) return Promise.resolve();
-  return new Promise((resolve) => {
-    const startedAt = Date.now();
-    const interval = setInterval(() => {
-      if (state.locationReady || Date.now() - startedAt >= maxWaitMs) {
-        clearInterval(interval);
-        resolve();
-      }
-    }, 100);
-  });
-}
-function observeQrEntryLocation() {}
 
 function workshopDistance(position) {
   if (!state.location || !Number.isFinite(Number(state.location.latitude)) || !Number.isFinite(Number(state.location.longitude))) return Infinity;
@@ -756,9 +1138,9 @@ function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
     cursor = segmentEnd;
   }
 }
+
 async function toggleQRSession() {
   if (!state.qrEntryPending || state.qrEntryBusy) return false;
-
   if (state.checkBusy) {
     if (!state.qrRetryHandle) {
       state.qrRetryHandle = setTimeout(() => {
@@ -768,10 +1150,7 @@ async function toggleQRSession() {
     }
     return false;
   }
-
-  if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady))) {
-    return false;
-  }
+  if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady))) return false;
   if (!currentUser()) return false;
 
   state.qrActionCompleted = false;
@@ -781,7 +1160,6 @@ async function toggleQRSession() {
   try {
     const user = currentUser();
     const existing = activeSessionFor(user.id);
-
     if (existing) {
       const closedSessions = closeActiveSessionsNow(user, Date.now());
       if (!closedSessions.length) throw new Error("Açık oturum kapatılamadı.");
@@ -807,11 +1185,7 @@ async function toggleQRSession() {
     render();
 
     const saved = await saveSession(session);
-    if (saved === false) {
-      toast("Giriş yapıldı; süre cihazda korundu ancak Firestore eşitlemesi başarısız oldu.", true);
-    } else {
-      toast(state.qrResultMessage);
-    }
+    toast(saved === false ? "Giriş yapıldı; süre cihazda korundu ancak Firestore eşitlemesi başarısız oldu." : state.qrResultMessage, saved === false);
     return true;
   } catch (error) {
     console.error("QR oturum işlemi başarısız:", error);
@@ -822,9 +1196,7 @@ async function toggleQRSession() {
     state.qrEntryPending = !state.qrActionCompleted;
     state.qrEntryBusy = false;
     state.qrPositionPromise = null;
-
     if (state.qrActionCompleted) setQrSessionMarker("done");
-
     try {
       const cleanUrl = new URL(window.location.href);
       const acceptedQrKeys = new Set(["workshopqr", "qr", "code", "atolye"]);
@@ -853,9 +1225,9 @@ function closeLeftoverSessionOnLogin(user) {
   void syncClosedSessions(closedSessions, "Önceki açık oturum kapatıldı ve süre kaydedildi.").catch((error) => console.error("Eski oturum eşitlenemedi:", error));
 }
 const QR_CLOSE_MESSAGE = "QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.";
+
 function startMemberSession(user, startedAt = Date.now()) {
   if (!user?.id) throw new Error("Oturum başlatmak için kullanıcı profili gerekli.");
-
   const actualStart = Number.isFinite(Number(startedAt)) ? Number(startedAt) : Date.now();
   closeActiveSessionsNow(user, actualStart).forEach((stale) => { void saveSession(stale); });
 
@@ -934,11 +1306,17 @@ async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının 
   if (!user || state.checkBusy) return false;
   const closedSessions = closeActiveSessionsNow(user);
   if (!closedSessions.length) return false;
-  saveLocal(); render();
-  try { return await syncClosedSessions(closedSessions, reason); }
-  catch (error) { console.error("Oturum kapatma eşitlemesi başarısız:", error); toast("Oturum kapandı; süre cihazda korundu ve Firestore eşitlemesi denenecek.", true); return false; }
+  saveLocal();
+  render();
+  try {
+    return await syncClosedSessions(closedSessions, reason);
+  } catch (error) {
+    console.error("Oturum kapatma eşitlemesi başarısız:", error);
+    toast("Oturum kapandı; süre cihazda korundu ve Firestore eşitlemesi denenecek.", true);
+    return false;
+  }
 }
-// Arka plan kontrolü anlık GPS kopmalarında hemen oturumu kesmek yerine 2 ardışık örnekte dışarıyı doğrular.
+
 async function checkActiveWorkshopLocation() {
   if (!KONUM_KONTROLU_AKTIF || !state.locationReady || state.locationCheckBusy || !currentUser()) return;
   const session = activeSession();
@@ -975,13 +1353,22 @@ async function checkActiveWorkshopLocation() {
 
 function signOut() {
   const closedSessions = closeActiveSessionsNow(currentUser());
-  state.currentUserId = null; state.activeSessionId = null; state.qrResultMessage = ""; state.qrEntryPending = false;
+  state.currentUserId = null;
+  state.activeSessionId = null;
+  state.qrResultMessage = "";
+  state.qrEntryPending = false;
   try { sessionStorage.removeItem(qrSessionMarkerKey()); } catch {}
-  saveLocal(); render();
+  saveLocal();
+  render();
   openAuth(state.users.length ? "login" : "register");
-  if (closedSessions.length) void syncClosedSessions(closedSessions, "Hesaptan çıkış yapıldı; atölye oturumu kapatıldı ve süre kaydedildi.").catch((error) => console.error("Çıkış oturumu eşitlenemedi:", error));
-  else toast("Hesaptan çıkış yapıldı.");
+  if (closedSessions.length) {
+    void syncClosedSessions(closedSessions, "Hesaptan çıkış yapıldı; atölye oturumu kapatıldı ve süre kaydedildi.")
+      .catch((error) => console.error("Çıkış oturumu eşitlenemedi:", error));
+  } else {
+    toast("Hesaptan çıkış yapıldı.");
+  }
 }
+
 async function toggleCheck() {
   if (state.checkBusy) return;
   const user = currentUser();
@@ -1009,11 +1396,10 @@ async function toggleCheck() {
     render();
 
     const saved = await saveSession(session);
-    if (saved === false) {
-      toast("Giriş yapıldı; süre cihazda korundu ancak Firestore eşitlemesi başarısız oldu.", true);
-    } else {
-      toast("Atölye girişin kaydedildi. Kolay gelsin!");
-    }
+    toast(
+      saved === false ? "Giriş yapıldı; süre cihazda korundu ancak Firestore eşitlemesi başarısız oldu." : "Atölye girişin kaydedildi. Kolay gelsin!",
+      saved === false
+    );
   } catch (error) {
     console.warn("Oturum işlemi tamamlanamadı.", error);
     saveLocal();
@@ -1026,18 +1412,39 @@ async function toggleCheck() {
 }
 
 function renderActive() {
-  const active = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter).map((user) => activeSessionFor(user.id)).filter(Boolean).sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
-  $("activeCount").textContent = String(active.length); $("activeCountLabel").textContent = `${active.length} KİŞİ`;
-  if (!active.length) { const message = state.departmentFilter === "Tümü" ? "Şimdilik atölyede kimse yok" : `${state.departmentFilter} biriminden şu an atölyede kimse yok`; $("activeList").innerHTML = `<div class="empty-state"><span class="empty-icon">⌁</span><strong>${esc(message)}</strong><p>İlk giriş yapan sen olabilirsin.</p></div>`; return; }
-  $("activeList").innerHTML = active.map((session) => { const user = state.users.find((person) => person.id === session.userId); if (!user) return ""; return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`; }).join("");
+  const active = uniqueUsers()
+    .filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter)
+    .map((user) => activeSessionFor(user.id))
+    .filter(Boolean)
+    .sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
+  $("activeCount").textContent = String(active.length);
+  $("activeCountLabel").textContent = `${active.length} KİŞİ`;
+  if (!active.length) {
+    const message = state.departmentFilter === "Tümü" ? "Şimdilik atölyede kimse yok" : `${state.departmentFilter} biriminden şu an atölyede kimse yok`;
+    $("activeList").innerHTML = `<div class="empty-state"><span class="empty-icon">⌁</span><strong>${esc(message)}</strong><p>İlk giriş yapan sen olabilirsin.</p></div>`;
+    return;
+  }
+  $("activeList").innerHTML = active.map((session) => {
+    const user = state.users.find((person) => person.id === session.userId);
+    if (!user) return "";
+    return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
+  }).join("");
 }
+
 function renderRanking(now) {
   const filteredUsers = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter);
-  const totals = filteredUsers.map((user) => ({ user, total: totalMs(user.id, now) })).filter(({ total }) => total > 0).sort((a, b) => b.total - a.total || a.user.name.localeCompare(b.user.name, "tr"));
+  const totals = filteredUsers
+    .map((user) => ({ user, total: totalMs(user.id, now) }))
+    .filter(({ total }) => total > 0)
+    .sort((a, b) => b.total - a.total || a.user.name.localeCompare(b.user.name, "tr"));
   $("rankingDescription").textContent = state.departmentFilter === "Tümü" ? "Toplam atölye süresine göre" : `${state.departmentFilter} birimi · toplam atölye süresi`;
-  if (!totals.length) { $("rankingList").innerHTML = `<div class="empty-state"><span class="empty-icon">✳</span><strong>${filteredUsers.length ? "Henüz çalışma süresi yok" : state.departmentFilter === "Tümü" ? "Henüz takım üyesi yok" : `${esc(state.departmentFilter)} biriminde üye yok`}</strong><p>Çalışma süresi oluştuğunda üyeler burada sıralanır.</p></div>`; return; }
+  if (!totals.length) {
+    $("rankingList").innerHTML = `<div class="empty-state"><span class="empty-icon">✳</span><strong>${filteredUsers.length ? "Henüz çalışma süresi yok" : state.departmentFilter === "Tümü" ? "Henüz takım üyesi yok" : `${esc(state.departmentFilter)} biriminde üye yok`}</strong><p>Çalışma süresi oluştuğunda üyeler burada sıralanır.</p></div>`;
+    return;
+  }
   $("rankingList").innerHTML = totals.map(({ user, total }, index) => `<div class="rank-row"><span class="rank-position">${index + 1}</span><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="rank-value">${prettyDuration(total)}</span></div>`).join("");
 }
+
 function renderDepartmentRanking(now) {
   const medals = ["🥇", "🥈", "🥉"];
   const rows = DEPARTMENTS.map((department) => {
@@ -1046,6 +1453,7 @@ function renderDepartmentRanking(now) {
   }).sort((a, b) => b.total - a.total || a.department.localeCompare(b.department, "tr"));
   $("departmentRankingList").innerHTML = rows.map((row, index) => `<button type="button" class="department-rank-row${state.departmentFilter === row.department ? " filtered" : ""}" data-department="${esc(row.department)}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; kişi sıralamasını filtrele"><span class="department-rank-number">${index + 1}.</span><span class="department-rank-medal" aria-hidden="true">${medals[index] || ""}</span><span class="department-rank-name">${esc(row.department)}</span><strong class="department-rank-time">${prettyDuration(row.total)}</strong><span class="department-rank-members">${row.members} üye</span></button>`).join("");
 }
+
 function renderDepartmentSummary(now) {
   const medals = ["🥇", "🥈", "🥉"];
   const rows = DEPARTMENTS.map((department) => {
@@ -1058,6 +1466,7 @@ function renderDepartmentSummary(now) {
     return `<button type="button" class="department-total${selected ? " selected" : ""}" data-department="${esc(row.department)}" aria-pressed="${selected}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; filtrele"><span class="department-total-rank"><span aria-hidden="true">${medals[index] || ""}</span><b>${index + 1}.</b></span><span class="department-total-name">${esc(row.department)}</span><strong>${prettyDuration(row.total)}</strong><small>${row.members} takım üyesi · filtrele</small></button>`;
   }).join("");
 }
+
 async function refreshManagerUsers(force = false) {
   if (!canManageWorkshopLocation() || !state.firebaseReady) return;
   if (state.managerRefreshPromise) return state.managerRefreshPromise;
@@ -1158,7 +1567,10 @@ function renderManagerPanel(now = Date.now()) {
   }
   const combinedSource = [...(state.managerUsers || []), ...(state.users || [])];
   const members = uniqueUsers(combinedSource).sort((a, b) => String(a.name || a.nameKey || "").localeCompare(String(b.name || b.nameKey || ""), "tr-TR"));
-  if (!members.length) { list.innerHTML = '<div class="manager-empty">Kayıtlı üye bulunamadı.</div>'; return; }
+  if (!members.length) {
+    list.innerHTML = '<div class="manager-empty">Kayıtlı üye bulunamadı.</div>';
+    return;
+  }
   list.innerHTML = members.map((user) => {
     const isFounder = user.id === state.currentUserId || canManageWorkshopLocation(user);
     const active = activeSessionFor(user.id);
@@ -1183,7 +1595,9 @@ async function deleteManagedUser(userId) {
   const relatedSessions = state.sessions.filter((session) => session.userId === user.id);
   try {
     await state.writeQueue;
-    state.pendingUserDeletes.add(user.id); state.deletedUserIds.add(user.id); state.pendingUserWrites.delete(user.id);
+    state.pendingUserDeletes.add(user.id);
+    state.deletedUserIds.add(user.id);
+    state.pendingUserWrites.delete(user.id);
     relatedSessions.forEach((session) => { state.pendingSessionDeletes.add(session.id); state.deletedSessionIds.add(session.id); });
     saveLocal();
     const { collection, deleteDoc, doc, getDocsFromServer } = state.firestore;
@@ -1194,16 +1608,22 @@ async function deleteManagedUser(userId) {
     const refreshedUsers = await getDocsFromServer(collection(state.db, "teams", TEAM_ID, "users"));
     if (refreshedUsers.docs.some((profile) => profile.id === user.id)) throw new Error("Silinen profil Firestore listesinden henüz düşmedi.");
     relatedSessions.forEach((session) => { state.pendingSessionDeletes.delete(session.id); state.deletedSessionIds.add(session.id); });
-    state.pendingUserDeletes.delete(user.id); state.pendingUserWrites.delete(user.id); state.deletedUserIds.add(user.id); state.knownRemoteUserIds.delete(user.id);
+    state.pendingUserDeletes.delete(user.id);
+    state.pendingUserWrites.delete(user.id);
+    state.deletedUserIds.add(user.id);
+    state.knownRemoteUserIds.delete(user.id);
     state.sessions = state.sessions.filter((session) => session.userId !== user.id);
     state.users = refreshedUsers.docs
       .map((profile) => ({ id: profile.id, ...profile.data() }))
       .filter((profile) => !state.deletedUserIds.has(profile.id) && !state.pendingUserDeletes.has(profile.id));
     state.knownRemoteUserIds = new Set(state.users.map((profile) => profile.id));
     if (state.deviceOwnerId === user.id) state.deviceOwnerId = null;
-    saveLocal(); render(); toast(`${user.name} ve ${relatedSessions.length} oturum kaydı silindi.`);
+    saveLocal();
+    render();
+    toast(`${user.name} ve ${relatedSessions.length} oturum kaydı silindi.`);
   } catch (error) {
-    console.error("Üye kaydı silinemedi.", error); setSync("error", "Silme başarısız");
+    console.error("Üye kaydı silinemedi.", error);
+    setSync("error", "Silme başarısız");
     toast("Kayıt silinemedi. Bağlantıyı kontrol edip yeniden dene.", true);
   }
 }
@@ -1216,29 +1636,63 @@ async function terminateManagedSessions(userId) {
   const activeSessions = activeSessionsFor(user.id);
   if (!activeSessions.length) { toast("Bu üyenin açık oturumu yok."); render(); return; }
   closeActiveSessionsNow(user);
-  saveLocal(); render();
+  saveLocal();
+  render();
   const results = await Promise.all(activeSessions.map((session) => saveSession(session)));
   if (results.some((result) => result === false)) { toast("Oturum cihazda kapatıldı; Firestore eşitlemesi yeniden denenecek.", true); return; }
-  render(); toast(`${user.name} adlı üyenin oturumu sonlandırıldı.`);
+  render();
+  toast(`${user.name} adlı üyenin oturumu sonlandırıldı.`);
 }
+
 function setDepartmentFilter(department) {
   state.departmentFilter = department;
   document.querySelectorAll(".department-filter").forEach((button) => {
     const selected = button.dataset.department === department;
-    button.classList.toggle("active", selected); button.setAttribute("aria-pressed", String(selected));
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
   });
-  const now = Date.now(); renderDepartmentSummary(now); renderActive(); renderDepartmentRanking(now); renderRanking(now);
+  const now = Date.now();
+  renderDepartmentSummary(now);
+  renderActive();
+  renderDepartmentRanking(now);
+  renderRanking(now);
 }
+
 function render() {
-  const user = currentUser(); const session = activeSession(); const now = Date.now(); const activeCard = $("checkCard");
+  const user = currentUser();
+  const session = activeSession();
+  const now = Date.now();
+  const activeCard = $("checkCard");
   if (user) {
-    $("headerName").textContent = user.name.split(" ")[0]; $("avatarInitials").textContent = initials(user.name); $("greeting").innerHTML = `Merhaba, ${esc(user.name.split(" ")[0])}<span>.</span>`; $("welcomeSub").textContent = `${user.department} birimi · Bugünkü çalışmana hoş geldin.`; $("departmentPill").textContent = user.department.toLocaleUpperCase("tr-TR");
-  } else { $("headerName").textContent = "Misafir"; $("avatarInitials").textContent = "HH"; $("greeting").innerHTML = `Merhaba<span>.</span>`; $("welcomeSub").textContent = "Atölye çalışmalarını takip etmeye hazır mısın?"; $("departmentPill").textContent = "BİRİMİN"; }
+    $("headerName").textContent = user.name.split(" ")[0];
+    $("avatarInitials").textContent = initials(user.name);
+    $("greeting").innerHTML = `Merhaba, ${esc(user.name.split(" ")[0])}<span>.</span>`;
+    $("welcomeSub").textContent = `${user.department} birimi · Bugünkü çalışmana hoş geldin.`;
+    $("departmentPill").textContent = user.department.toLocaleUpperCase("tr-TR");
+  } else {
+    $("headerName").textContent = "Misafir";
+    $("avatarInitials").textContent = "HH";
+    $("greeting").innerHTML = `Merhaba<span>.</span>`;
+    $("welcomeSub").textContent = "Atölye çalışmalarını takip etmeye hazır mısın?";
+    $("departmentPill").textContent = "BİRİMİN";
+  }
   const isCheckedIn = Boolean(session);
   if (isCheckedIn) {
-    activeCard.classList.add("is-active"); $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE"; $("statusTitle").textContent = "Atölyedesin, kolay gelsin!"; $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Süren canlı olarak sayılıyor`; $("timer").innerHTML = clockDuration(sessionClockMs(session, now)).replaceAll(":", "<span>:</span>"); $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE"; $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
+    activeCard.classList.add("is-active");
+    $("statusKicker").textContent = "ATÖLYEDE GEÇEN SÜRE";
+    $("statusTitle").textContent = "Atölyedesin, kolay gelsin!";
+    $("statusDetail").textContent = `Giriş saatin ${formatTime(session.startedAt)} · Süren canlı olarak sayılıyor`;
+    $("timer").innerHTML = clockDuration(sessionClockMs(session, now)).replaceAll(":", "<span>:</span>");
+    $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE";
+    $("lastAction").textContent = `Giriş: ${formatTime(session.startedAt)}`;
   } else {
-    activeCard.classList.remove("is-active"); $("statusKicker").textContent = "ATÖLYE DURUMUN"; $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın"; $("statusDetail").textContent = user ? "Kayıtlı atölye konumundayken süren aktif olur." : "Hazır olduğunda giriş yaparak süreni başlat."; $("timer").innerHTML = "00<span>:</span>00<span>:</span>00"; $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE"; $("lastAction").textContent = user ? "Bugünkü çalışmanı takip et" : "Giriş yapmak için dokun";
+    activeCard.classList.remove("is-active");
+    $("statusKicker").textContent = "ATÖLYE DURUMUN";
+    $("statusTitle").textContent = user ? "Şu an atölyede değilsin" : "Henüz giriş yapmadın";
+    $("statusDetail").textContent = user ? "Kayıtlı atölye konumundayken süren aktif olur." : "Hazır olduğunda giriş yaparak süreni başlat.";
+    $("timer").innerHTML = "00<span>:</span>00<span>:</span>00";
+    $("timerCaption").innerHTML = "SAAT&nbsp;&nbsp;&nbsp; DAKİKA&nbsp;&nbsp;&nbsp; SANİYE";
+    $("lastAction").textContent = user ? "Bugünkü çalışmanı takip et" : "Giriş yapmak için dokun";
   }
   if (!isCheckedIn && state.qrEntryPending) {
     $("statusDetail").textContent = user ? "QR isteği alındı; profil ve oturum bilgileri yüklenince işlem yapılacak." : "QR isteği alındı. Hesabını seçip giriş yaptığında işlem devam edecek.";
@@ -1249,8 +1703,10 @@ function render() {
   } else if (isCheckedIn && state.qrResultMessage) {
     $("statusDetail").textContent = `${state.qrResultMessage} · Giriş saatin ${formatTime(session.startedAt)} · Süren canlı olarak sayılıyor`;
   }
-  const total = user ? totalMs(user.id, now) : 0; $("totalTime").textContent = prettyDuration(total);
-  const todays = session ? sessionClockMs(session, now) : 0; $("todayTime").textContent = prettyDuration(todays);
+  const total = user ? totalMs(user.id, now) : 0;
+  $("totalTime").textContent = prettyDuration(total);
+  const todays = session ? sessionClockMs(session, now) : 0;
+  $("todayTime").textContent = prettyDuration(todays);
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
   $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı` : "Önce atölye GPS konumunu ayarla";
   $("locationState").textContent = state.location ? `${MAX_MESAFE_METRE} M` : "GEREKLİ";
@@ -1258,19 +1714,37 @@ function render() {
   $("setLocationButton").disabled = !canManageWorkshopLocation(user);
   $("setLocationButton").textContent = state.location ? "Atölye Konumunu Güncelle" : "Şu Anki Konumumu Atölye Olarak Ayarla";
   $("accountSignOut").hidden = !user;
-  renderDepartmentSummary(now); renderActive(); renderDepartmentRanking(now); renderRanking(now); renderManagerPanel(now);
+  renderDepartmentSummary(now);
+  renderActive();
+  renderDepartmentRanking(now);
+  renderRanking(now);
+  renderManagerPanel(now);
 }
-function setTheme(theme) { document.body.classList.toggle("light", theme === "light"); $("themeIcon").textContent = theme === "light" ? "☼" : "☾"; localStorage.setItem("hicazTheme", theme); }
+
+function setTheme(theme) {
+  document.body.classList.toggle("light", theme === "light");
+  $("themeIcon").textContent = theme === "light" ? "☼" : "☾";
+  localStorage.setItem("hicazTheme", theme);
+}
 function setTab(panelId) {
-  for (const button of document.querySelectorAll(".tab")) { const selected = button.dataset.tab === panelId; button.classList.toggle("active", selected); button.setAttribute("aria-selected", String(selected)); }
-  $("activePanel").hidden = panelId !== "activePanel"; $("rankingPanel").hidden = panelId !== "rankingPanel";
+  for (const button of document.querySelectorAll(".tab")) {
+    const selected = button.dataset.tab === panelId;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-selected", String(selected));
+  }
+  $("activePanel").hidden = panelId !== "activePanel";
+  $("rankingPanel").hidden = panelId !== "rankingPanel";
 }
 function setRankingView(view) {
   const people = view === "people";
-  $("departmentRankView").hidden = people; $("peopleRankView").hidden = !people;
-  $("departmentRankTab").classList.toggle("active", !people); $("departmentRankTab").setAttribute("aria-selected", String(!people));
-  $("peopleRankTab").classList.toggle("active", people); $("peopleRankTab").setAttribute("aria-selected", String(people));
+  $("departmentRankView").hidden = people;
+  $("peopleRankView").hidden = !people;
+  $("departmentRankTab").classList.toggle("active", !people);
+  $("departmentRankTab").setAttribute("aria-selected", String(!people));
+  $("peopleRankTab").classList.toggle("active", people);
+  $("peopleRankTab").setAttribute("aria-selected", String(people));
 }
+
 function captureWorkshopQrRequest() {
   let matchedKeys = [];
   try {
@@ -1302,18 +1776,27 @@ function captureWorkshopQrRequest() {
     return matchedKeys.length > 0;
   }
 }
+
 function boot() {
   readLocal();
   state.qrEntryPending = captureWorkshopQrRequest();
   state.locationReady = Boolean(state.location);
   setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
-  $("authForm").addEventListener("submit", handleAuth); $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light")); $("modalClose").addEventListener("click", closeAuth);
+  $("authForm").addEventListener("submit", handleAuth);
+  $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light"));
+  $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
   document.querySelectorAll(".ranking-switch-button").forEach((button) => button.addEventListener("click", () => setRankingView(button.dataset.rankingView)));
-  $("departmentRankingList").addEventListener("click", (event) => { const row = event.target.closest(".department-rank-row"); if (row) { setDepartmentFilter(row.dataset.department); setRankingView("people"); } });
+  $("departmentRankingList").addEventListener("click", (event) => {
+    const row = event.target.closest(".department-rank-row");
+    if (row) { setDepartmentFilter(row.dataset.department); setRankingView("people"); }
+  });
   document.querySelectorAll(".department-filter").forEach((button) => button.addEventListener("click", () => setDepartmentFilter(button.dataset.department)));
-  $("departmentSummary").addEventListener("click", (event) => { const card = event.target.closest(".department-total"); if (card) setDepartmentFilter(card.dataset.department); });
+  $("departmentSummary").addEventListener("click", (event) => {
+    const card = event.target.closest(".department-total");
+    if (card) setDepartmentFilter(card.dataset.department);
+  });
   $("profileButton").addEventListener("click", () => openAuth(state.users.length ? "login" : "register", true));
   $("accountSignOut").addEventListener("click", () => { $("managerPanel").hidden = true; signOut(); });
   $("managerUserList").addEventListener("click", (event) => {
@@ -1325,25 +1808,51 @@ function boot() {
     action.finally(() => { if (button.isConnected) button.disabled = false; });
   });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
-  $("pinRecoveryButton").addEventListener("click", () => { $("pinRecoveryBox").hidden = false; $("resetName").focus(); }); $("resetPinSubmit").addEventListener("click", resetPin);
+  $("pinRecoveryButton").addEventListener("click", () => { $("pinRecoveryBox").hidden = false; $("resetName").focus(); });
+  $("resetPinSubmit").addEventListener("click", resetPin);
   $("fullName").addEventListener("input", (event) => { if (state.authMode === "login") event.currentTarget.value = event.currentTarget.value.slice(0, 60); });
   $("pin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("resetPin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
-  $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date()); render(); state.timerHandle = setInterval(render, 1000);
+  $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
+  render();
+  state.timerHandle = setInterval(render, 1000);
   const safeLocationCheck = () => { void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error)); };
   state.locationMonitorHandle = setInterval(safeLocationCheck, LOCATION_CHECK_INTERVAL_MS);
-  document.addEventListener("visibilitychange", () => { try { if (document.visibilityState === "visible") safeLocationCheck(); } catch (error) { console.error("Görünürlük konum kontrolü başlatılamadı:", error); } });
-  window.addEventListener("focus", () => { try { safeLocationCheck(); } catch (error) { console.error("Odak konum kontrolü başlatılamadı:", error); } });
+  document.addEventListener("visibilitychange", () => {
+    try {
+      if (document.visibilityState === "visible") {
+        safeLocationCheck();
+        void tryAutoStartSessionOnVisit();
+      }
+    } catch (error) {
+      console.error("Görünürlük konum kontrolü başlatılamadı:", error);
+    }
+  });
+  window.addEventListener("focus", () => {
+    try {
+      safeLocationCheck();
+      void tryAutoStartSessionOnVisit();
+    } catch (error) {
+      console.error("Odak konum kontrolü başlatılamadı:", error);
+    }
+  });
   const cached = currentUser();
   if (!cached && state.qrEntryPending) {
     $("authModal").hidden = true;
     $("lastAction").textContent = "QR beklemede · hesap seçmek için profiline dokun";
     toast("QR hazır. Hesabını profilden seçip giriş yaptığında konum kontrolü devam eder.");
-  } else if (!cached) openAuth(state.users.length ? "login" : "register");
-  else { $("authModal").hidden = true; }
+  } else if (!cached) {
+    openAuth(state.users.length ? "login" : "register");
+  } else {
+    $("authModal").hidden = true;
+  }
   if (cached) {
-    if (state.qrEntryPending) void toggleQRSession().catch((error) => console.error("QR oturumu başlatılamadı:", error));
-    else safeLocationCheck();
+    if (state.qrEntryPending) {
+      void toggleQRSession().catch((error) => console.error("QR oturumu başlatılamadı:", error));
+    } else {
+      safeLocationCheck();
+      void tryAutoStartSessionOnVisit();
+    }
   }
   connectFirebase();
 }
