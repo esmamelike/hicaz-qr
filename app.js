@@ -34,6 +34,7 @@ const state = {
   pendingUserDeletes: new Set(),
   pendingSessionDeletes: new Set(),
   pendingUserWrites: new Set(),
+  pendingSessionWrites: new Set(),
   userIdAliases: {},
   activeSessionId: null,
   location: null,
@@ -152,12 +153,34 @@ const asDate = (value) => {
 };
 
 const sessionStartMs = (session) => {
-  if (!session || session.endedAt) return NaN;
+  if (!session) return NaN;
   const raw = session.sessionStartTime ?? session.startedAt ?? session.startTime;
   if (raw === undefined || raw === null) return NaN;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
   const ms = asDate(raw).getTime();
   return Number.isFinite(ms) ? ms : NaN;
+};
+
+const mergeDailyTotals = (a = {}, b = {}) => {
+  const merged = { ...(a && typeof a === "object" ? a : {}) };
+  if (b && typeof b === "object") {
+    for (const [key, value] of Object.entries(b)) {
+      const next = Math.max(0, Number(value) || 0);
+      const prev = Math.max(0, Number(merged[key]) || 0);
+      if (next > prev) merged[key] = next;
+    }
+  }
+  return merged;
+};
+
+const addDailyTotals = (base = {}, extra = {}) => {
+  const combined = { ...(base && typeof base === "object" ? base : {}) };
+  if (extra && typeof extra === "object") {
+    for (const [key, value] of Object.entries(extra)) {
+      combined[key] = Math.max(0, Number(combined[key]) || 0) + Math.max(0, Number(value) || 0);
+    }
+  }
+  return combined;
 };
 
 const durationMs = (session, now = Date.now()) => {
@@ -346,6 +369,7 @@ function readLocal() {
     state.pendingUserDeletes = new Set((saved.pendingUserDeletes || []).filter((id) => state.deletedUserIds.has(id)));
     state.pendingSessionDeletes = new Set((saved.pendingSessionDeletes || []).filter((id) => state.deletedSessionIds.has(id)));
     state.pendingUserWrites = new Set(saved.pendingUserWrites || []);
+    state.pendingSessionWrites = new Set(saved.pendingSessionWrites || []);
     state.userIdAliases = saved.userIdAliases || {};
     RETIRED_USER_IDS.forEach((id) => {
       state.deletedUserIds.add(id);
@@ -487,6 +511,7 @@ function saveLocal() {
         pendingUserDeletes: [...state.pendingUserDeletes],
         pendingSessionDeletes: [...state.pendingSessionDeletes],
         pendingUserWrites: [...state.pendingUserWrites],
+        pendingSessionWrites: [...state.pendingSessionWrites],
         userIdAliases: state.userIdAliases
       })
     );
@@ -569,6 +594,9 @@ function mergeRemoteUsers(remoteUsers) {
   );
   state.users = [...cleanedRemote, ...localOnly];
   canonicalizeProfiles();
+  if (state.deviceOwnerId && !state.users.some((user) => user.id === state.deviceOwnerId)) {
+    state.deviceOwnerId = state.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || null;
+  }
   if (!state.currentUserId && !state.activeSessionId) {
     state.authMode = state.users.length ? "login" : "register";
   }
@@ -589,7 +617,9 @@ function mergeRemoteSessions(remoteSessions) {
     remoteSessions.filter((session) => canonicalUserId(session.userId) !== session.userId).map((session) => session.id)
   );
   state.knownRemoteSessionIds.forEach((id) => {
-    if (!remoteIds.has(id) && state.sessions.some((session) => session.id === id)) {
+    const local = localById.get(id);
+    const isLocalActive = local && !local.endedAt && Number.isFinite(sessionStartMs(local));
+    if (!remoteIds.has(id) && local && !isLocalActive && !state.pendingSessionWrites.has(id)) {
       state.deletedSessionIds.add(id);
     }
   });
@@ -619,37 +649,95 @@ function mergeRemoteSessions(remoteSessions) {
       if (aliasMigratedIds.has(remote.id)) sessionsToSync.push(remote);
       return remote;
     }
+    const mergedTotalMs = local.needsTotalsMerge
+      ? Math.max(0, Number(remote.totalMs) || 0) + Math.max(0, Number(local.unmergedLocalMs) || 0)
+      : Math.max(Number(remote.totalMs) || 0, Number(local.totalMs) || 0);
+    const mergedDailyTotals = local.needsTotalsMerge
+      ? addDailyTotals(remote.dailyTotals, local.unmergedDailyTotals)
+      : mergeDailyTotals(remote.dailyTotals, local.dailyTotals);
+
     if (!local.endedAt && Number.isFinite(sessionStartMs(local))) {
-      return {
+      const mergedActive = {
         ...remote,
         ...local,
+        totalMs: mergedTotalMs,
+        dailyTotals: mergedDailyTotals,
         endedAt: null,
         activeSession: true,
         isInside: true
       };
+      delete mergedActive.needsTotalsMerge;
+      delete mergedActive.unmergedLocalMs;
+      delete mergedActive.unmergedDailyTotals;
+      const remoteStart = asDate(remote.startedAt ?? remote.startTime).getTime();
+      const localStart = sessionStartMs(mergedActive);
+      const needsSync =
+        Boolean(remote.endedAt) ||
+        !Number.isFinite(remoteStart) ||
+        Math.abs(remoteStart - localStart) > 1000 ||
+        (Number(remote.totalMs) || 0) < mergedActive.totalMs ||
+        state.pendingSessionWrites.has(mergedActive.id);
+      if (needsSync) sessionsToSync.push(mergedActive);
+      return mergedActive;
     }
-    const localEnd = local.endedAt ? asDate(local.endedAt).getTime() : 0;
-    const remoteEnd = remote.endedAt ? asDate(remote.endedAt).getTime() : 0;
-    if (localEnd > remoteEnd) {
-      sessionsToSync.push(local);
-      return { ...remote, endedAt: local.endedAt, activeSession: false, isInside: false, sessionStartTime: null };
+
+    const localEnd = local.endedAt ? asDate(local.endedAt).getTime() || 0 : 0;
+    const remoteEnd = remote.endedAt ? asDate(remote.endedAt).getTime() || 0 : 0;
+    if (state.pendingSessionWrites.has(local.id) || localEnd > remoteEnd) {
+      const mergedClosed = {
+        ...remote,
+        ...local,
+        totalMs: mergedTotalMs,
+        dailyTotals: mergedDailyTotals,
+        endedAt: local.endedAt,
+        activeSession: false,
+        isInside: false,
+        sessionStartTime: null
+      };
+      delete mergedClosed.needsTotalsMerge;
+      delete mergedClosed.unmergedLocalMs;
+      delete mergedClosed.unmergedDailyTotals;
+      sessionsToSync.push(mergedClosed);
+      return mergedClosed;
     }
-    return { ...local, ...remote };
+
+    const mergedRemote = {
+      ...local,
+      ...remote,
+      totalMs: mergedTotalMs,
+      dailyTotals: mergedDailyTotals
+    };
+    delete mergedRemote.needsTotalsMerge;
+    delete mergedRemote.unmergedLocalMs;
+    delete mergedRemote.unmergedDailyTotals;
+    if ((Number(remote.totalMs) || 0) < mergedRemote.totalMs) {
+      sessionsToSync.push(mergedRemote);
+    }
+    return mergedRemote;
   });
 
-  const localOnly = state.sessions.filter(
-    (session) =>
-      (!remoteIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) &&
-      !state.deletedSessionIds.has(session.id) &&
-      state.users.some((user) => user.id === canonicalUserId(session.userId))
-  );
+  const localOnly = state.sessions
+    .filter(
+      (session) =>
+        (!remoteIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) &&
+        !state.deletedSessionIds.has(session.id) &&
+        state.users.some((user) => user.id === canonicalUserId(session.userId))
+    )
+    .map((session) => {
+      if (!session.needsTotalsMerge) return session;
+      const cleaned = { ...session };
+      delete cleaned.needsTotalsMerge;
+      delete cleaned.unmergedLocalMs;
+      delete cleaned.unmergedDailyTotals;
+      return cleaned;
+    });
   sessionsToSync.push(...localOnly);
   state.sessions = deduplicateSessions([...merged, ...localOnly]).sort(
     (a, b) => (asDate(b.startedAt).getTime() || 0) - (asDate(a.startedAt).getTime() || 0)
   );
   saveLocal();
   sessionsToSync
-    .filter((session) => !isZeroDurationSession(session) && !state.pendingSessionDeletes.has(session.id))
+    .filter((session) => (isMemberSummary(session) || !isZeroDurationSession(session)) && !state.pendingSessionDeletes.has(session.id))
     .forEach((session) => saveSession(session));
 }
 
@@ -725,6 +813,8 @@ async function connectFirebase() {
         refreshAfterRemoteSnapshot();
       } catch (error) {
         console.error("Firestore session snapshot failed:", error);
+        state.sessionsSnapshotReady = true;
+        state.firebaseConnecting = false;
       }
     }, (error) => {
       console.error(error);
@@ -808,30 +898,45 @@ function saveUser(user) {
 }
 
 function saveSession(session) {
+  if (!session?.id) return Promise.resolve(false);
+  state.pendingSessionWrites.add(session.id);
   if (!state.firebaseReady) {
     saveLocal();
-    return Promise.resolve();
+    return Promise.resolve(false);
   }
   const { doc, setDoc } = state.firestore;
-  const data = { userId: session.userId, startedAt: asDate(session.startedAt), startTime: asDate(session.startedAt) };
-  if (session.endedAt) data.endedAt = asDate(session.endedAt);
-  else if (isMemberSummary(session)) data.endedAt = state.firestore.deleteField();
+  const startDate = asDate(session.startedAt ?? session.startTime ?? session.sessionStartTime);
+  const safeStartDate = Number.isFinite(startDate.getTime()) ? startDate : new Date();
+  const data = {
+    userId: session.userId,
+    startedAt: safeStartDate,
+    startTime: safeStartDate
+  };
+  if (session.endedAt) {
+    const endDate = asDate(session.endedAt);
+    data.endedAt = Number.isFinite(endDate.getTime()) ? endDate : new Date();
+    data.activeSession = false;
+    data.isInside = false;
+  } else {
+    data.endedAt = null;
+    data.activeSession = true;
+    data.isInside = true;
+  }
   if (isMemberSummary(session)) {
     data.recordType = "member-summary";
-    data.totalMs = Math.max(0, Number(session.totalMs) || 0);
-    data.dailyTotals = session.dailyTotals || {};
+    if (!session.needsTotalsMerge) {
+      data.totalMs = Math.max(0, Number(session.totalMs) || 0);
+      data.dailyTotals = session.dailyTotals || {};
+    }
   }
-  return setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })
-    .then(() => {
+  return enqueueWrite(() =>
+    setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true }).then(() => {
+      state.pendingSessionWrites.delete(session.id);
       setSync("", "Firestore'a bağlı");
+      saveLocal();
       return true;
     })
-    .catch((error) => {
-      console.warn("Oturum cihazda kayıtlı; Firestore eşitlemesi yapılamadı.", error);
-      setSync("offline", "Cihazda kayıtlı");
-      saveLocal();
-      return false;
-    });
+  );
 }
 
 function refreshAfterRemoteSnapshot() {
@@ -954,12 +1059,13 @@ async function createUserIfAbsent(user) {
 }
 
 function completeUserLogin(user, greetingText) {
+  state.deletedUserIds.delete(user.id);
+  state.pendingUserDeletes.delete(user.id);
   const index = state.users.findIndex((item) => item.id === user.id);
   if (index < 0) state.users.push(user);
   else state.users[index] = user;
   state.currentUserId = user.id;
-  state.rememberMe = true;
-  if ($("rememberMe")) $("rememberMe").checked = true;
+  state.rememberMe = state.authMode === "register" ? true : ($("rememberMe")?.checked ?? true);
   state.deviceOwnerId = state.deviceOwnerId || user.id;
   const session = startMemberSession(user, Date.now());
   state.activeSessionId = session.id;
@@ -972,7 +1078,9 @@ function completeUserLogin(user, greetingText) {
   toast(greetingText);
   $("authModal").hidden = true;
   $("authForm").reset();
+  if ($("rememberMe")) $("rememberMe").checked = state.rememberMe;
   render();
+  restartRenderTimer();
   void checkActiveWorkshopLocation().catch((error) => console.error("Location check failed:", error));
 }
 
@@ -1245,13 +1353,25 @@ function addElapsedByLocalDay(dailyTotals, startedAt, endedAt) {
 
 function startMemberSession(user, startedAt = Date.now()) {
   const now = Number.isFinite(Number(startedAt)) ? Number(startedAt) : Date.now();
-  closeActiveSessionsNow(user, now).forEach((stale) => {
-    void saveSession(stale);
-  });
   const sessionId = memberSessionId(user.id);
+  state.deletedSessionIds.delete(sessionId);
+  state.pendingSessionDeletes.delete(sessionId);
+  const hadExistingSummary = state.sessions.some((item) => item.id === sessionId);
+  closeActiveSessionsNow(user, now)
+    .filter((stale) => stale.id !== sessionId)
+    .forEach((stale) => {
+      void saveSession(stale);
+    });
   let session = state.sessions.find((item) => item.id === sessionId);
   if (!session) {
-    session = { id: sessionId, userId: user.id, recordType: "member-summary", totalMs: 0, dailyTotals: {} };
+    session = {
+      id: sessionId,
+      userId: user.id,
+      recordType: "member-summary",
+      totalMs: 0,
+      dailyTotals: {},
+      needsTotalsMerge: !hadExistingSummary && !state.sessionsSnapshotReady
+    };
   } else {
     state.sessions = state.sessions.filter((item) => item.id !== sessionId);
   }
@@ -1271,6 +1391,7 @@ function startMemberSession(user, startedAt = Date.now()) {
   });
   state.sessions.unshift(session);
   state.activeSessionId = session.id;
+  state.pendingSessionWrites.add(session.id);
   return session;
 }
 
@@ -1284,11 +1405,17 @@ function closeActiveSessionsNow(user, endedAt = Date.now()) {
       session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsed;
       session.dailyTotals = { ...(session.dailyTotals || {}) };
       addElapsedByLocalDay(session.dailyTotals, safeStart, Math.max(endedAt, safeStart + elapsed));
+      if (session.needsTotalsMerge) {
+        session.unmergedLocalMs = Math.max(0, Number(session.unmergedLocalMs) || 0) + elapsed;
+        session.unmergedDailyTotals = { ...(session.unmergedDailyTotals || {}) };
+        addElapsedByLocalDay(session.unmergedDailyTotals, safeStart, Math.max(endedAt, safeStart + elapsed));
+      }
     }
     session.endedAt = Math.max(endedAt, safeStart);
     session.sessionStartTime = null;
     session.activeSession = false;
     session.isInside = false;
+    state.pendingSessionWrites.add(session.id);
   });
   if (sessions.length) {
     state.activeSessionId = null;
@@ -1704,6 +1831,7 @@ function render() {
   }
   if (leaveBtn) {
     leaveBtn.hidden = !user || !isCheckedIn;
+    leaveBtn.disabled = state.checkBusy;
   }
 
   renderDepartmentSummary(now);
@@ -1739,10 +1867,16 @@ function setRankingView(view) {
   $("peopleRankTab").setAttribute("aria-selected", String(people));
 }
 
+function restartRenderTimer() {
+  clearInterval(state.timerHandle);
+  state.timerHandle = setInterval(render, 500);
+}
+
 function boot() {
   readLocal();
   state.locationReady = Boolean(state.location);
-  setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
+  const prefersLight = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
+  setTheme(localStorage.getItem("hicazTheme") || (prefersLight ? "light" : "dark"));
   $("authForm").addEventListener("submit", handleAuth);
   $("themeToggle").addEventListener("click", () => setTheme(document.body.classList.contains("light") ? "dark" : "light"));
   $("modalClose").addEventListener("click", closeAuth);
@@ -1811,21 +1945,20 @@ function boot() {
     openAuth(state.users.length ? "login" : "register");
   } else {
     $("authModal").hidden = true;
-    const existingSession = activeSessionFor(cached.id);
-    if (qrFromUrl || !existingSession) {
+    if (qrFromUrl) {
       const freshSession = startMemberSession(cached, Date.now());
       state.activeSessionId = freshSession.id;
       state.qrEntryPending = false;
-      state.qrResultMessage = qrFromUrl
-        ? "QR ile atölyeye giriş yapıldı, süre sayılıyor."
-        : "Atölyeye giriş yapıldı, süre sayılıyor.";
+      state.qrResultMessage = "QR ile atölyeye giriş yapıldı, süre sayılıyor.";
       saveLocal();
       void saveSession(freshSession);
+    } else {
+      activeSession();
     }
   }
 
   render();
-  state.timerHandle = setInterval(render, 1000);
+  restartRenderTimer();
   const safeLocationCheck = () => {
     void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error));
   };
