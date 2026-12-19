@@ -682,6 +682,12 @@ function saveUser(user) {
   });
 }
 
+function safeFirestoreDate(value, fallbackMs = Date.now()) {
+  const date = asDate(value);
+  if (date instanceof Date && Number.isFinite(date.getTime())) return date;
+  const fallback = new Date(Number.isFinite(Number(fallbackMs)) ? Number(fallbackMs) : Date.now());
+  return Number.isFinite(fallback.getTime()) ? fallback : new Date();
+}
 function saveSession(session) {
   if (!session?.id || !session.userId) return Promise.resolve(false);
   if (!state.firebaseReady) {
@@ -690,21 +696,23 @@ function saveSession(session) {
   }
 
   const { doc, setDoc, deleteField } = state.firestore;
-  const updatedAt = Number(session.updatedAt) || Date.now();
+  const rawUpdatedAt = Number(session.updatedAt);
+  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
   session.updatedAt = updatedAt;
 
+  const startDate = safeFirestoreDate(session.startedAt ?? session.startTime ?? session.sessionStartTime, updatedAt);
   const data = {
     userId: session.userId,
-    startedAt: asDate(session.startedAt),
-    startTime: asDate(session.startedAt),
+    startedAt: startDate,
+    startTime: startDate,
     updatedAt,
     activeSession: !session.endedAt,
     isInside: !session.endedAt,
-    sessionStartTime: session.endedAt ? null : sessionStartMs(session)
+    sessionStartTime: session.endedAt ? null : startDate.getTime()
   };
 
   if (session.endedAt) {
-    data.endedAt = asDate(session.endedAt);
+    data.endedAt = safeFirestoreDate(session.endedAt, startDate.getTime());
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
   } else {
     data.endedAt = deleteField();
@@ -1129,6 +1137,8 @@ async function checkLocation({ silent = false } = {}) {
 
     const accuracy = Number(position?.coords?.accuracy) || 0;
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
+    // Bilgisayar/IP konumlarında accuracy çok yüksek (örn. 1000-50000m) gelebilir.
+    // Gerçek GPS/Wi-Fi sapması için toleransı makul tutalım.
     const isRoughNetworkLocation = accuracy > 1500;
     const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 5000) : Math.min(accuracy, 200);
     const effectiveDistance = Math.max(0, distance - tolerance);
@@ -1177,6 +1187,7 @@ async function getDevicePosition() {
       if (pos && Number.isFinite(Number(pos.coords?.latitude)) && Number.isFinite(Number(pos.coords?.longitude))) {
         samples.push(pos);
         const acc = Number(pos.coords?.accuracy) || Infinity;
+        // Eğer 35m altında çok net bir GPS kilidi geldiyse hemen kabul et
         if (acc <= 35 && opts.maximumAge === 0) {
           return pos;
         }
