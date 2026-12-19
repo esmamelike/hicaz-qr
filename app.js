@@ -84,7 +84,8 @@ const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
 const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
-const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user));
+const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
+const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -395,7 +396,15 @@ function mergeRemoteUsers(remoteUsers) {
       if (state.deviceOwnerId === local.id) state.deviceOwnerId = remote.id;
       state.sessions = state.sessions.map((session) => session.userId === local.id ? { ...session, userId: remote.id } : session);
     }
-    return { ...local, ...remote, pinHash: remote.pinHash || local?.pinHash || "", deviceId: remote.deviceId || local?.deviceId || "" };
+    return {
+      ...local,
+      ...remote,
+      requestedRole: remote.requestedRole || local?.requestedRole || "member",
+      captainApproved: typeof remote.captainApproved === "boolean" ? remote.captainApproved : Boolean(local?.captainApproved),
+      role: remote.role || (remote.captainApproved ? "captain" : (local?.role || "member")),
+      pinHash: remote.pinHash || local?.pinHash || "",
+      deviceId: remote.deviceId || local?.deviceId || ""
+    };
   });
   state.sessions.filter((session) => oldSessionOwners.has(session.id) && oldSessionOwners.get(session.id) !== session.userId).forEach((session) => saveSession(session));
   const remoteCanonicalIds = new Set(state.users.map((user) => user.id));
@@ -659,6 +668,9 @@ function saveUser(user) {
       emailKey: state.firestore.deleteField(),
       deviceId: user.deviceId || "",
       department: user.department,
+      requestedRole: user.requestedRole || "member",
+      captainApproved: Boolean(user.captainApproved),
+      role: user.captainApproved ? "captain" : (user.role || "member"),
       pinHash: user.pinHash,
       createdAt: user.createdAt
     }, { merge: true }).then(() => true)
@@ -773,6 +785,11 @@ function switchMode(mode) {
   $("fullName").placeholder = isRegister ? "Örn. Deniz Yılmaz" : "Kayıtta kullandığın ad soyad";
   $("departmentLabel").hidden = !isRegister;
   $("department").hidden = !isRegister;
+  if ($("roleLabel")) $("roleLabel").hidden = !isRegister;
+  if ($("roleSelect")) {
+    $("roleSelect").hidden = !isRegister;
+    if (isRegister) $("roleSelect").value = "member";
+  }
   $("pinHint").textContent = isRegister ? "PIN'in bu cihazda hatırlanır." : "Kayıtlı adını ve 4 haneli PIN'ini kullan.";
   $("authSubmit").innerHTML = isRegister ? 'Hesap oluştur <span>→</span>' : 'Giriş yap <span>→</span>';
   $("rememberRow").hidden = isRegister;
@@ -813,6 +830,9 @@ function profileData(user) {
     nameKey: normalizeName(user.nameKey || user.name),
     deviceId: user.deviceId || "",
     department: user.department,
+    requestedRole: user.requestedRole || "member",
+    captainApproved: Boolean(user.captainApproved),
+    role: user.captainApproved ? "captain" : (user.role || "member"),
     pinHash: user.pinHash || "",
     createdAt: user.createdAt || new Date().toISOString()
   };
@@ -951,6 +971,7 @@ async function handleAuth(event) {
       const name = cleanDisplayName($("fullName").value);
       const nameKey = normalizeName(name);
       const department = $("department").value;
+      const requestedRole = $("roleSelect")?.value === "captain" ? "captain" : "member";
       if (name.length < 3) { errorEl.textContent = "Lütfen adını ve soyadını yaz."; return; }
       if (!DEPARTMENTS.includes(department)) { errorEl.textContent = "Lütfen geçerli bir birim seç."; return; }
       if (!state.firebaseReady) { errorEl.textContent = "Yeni hesap Firestore'a kaydedilemedi. İnternet bağlantısını kontrol edip yeniden dene."; return; }
@@ -979,7 +1000,18 @@ async function handleAuth(event) {
         errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap.";
         return;
       }
-      const user = { id: stableUserDocumentId(nameKey), name, nameKey, deviceId: state.deviceId, department, pinHash, createdAt: new Date().toISOString() };
+      const user = {
+        id: stableUserDocumentId(nameKey),
+        name,
+        nameKey,
+        deviceId: state.deviceId,
+        department,
+        requestedRole,
+        captainApproved: false,
+        role: "member",
+        pinHash,
+        createdAt: new Date().toISOString()
+      };
       const creation = await createUserIfAbsent(user);
       if (!creation.created) {
         const existing = creation.user;
@@ -996,7 +1028,9 @@ async function handleAuth(event) {
       state.deviceOwnerId = user.id;
       state.activeSessionId = null;
       saveLocal();
-      toast(`Hoş geldin, ${name.split(" ")[0]}!`);
+      toast(requestedRole === "captain"
+        ? `Hoş geldin, ${name.split(" ")[0]}! Kaptan talebin kurucu onayına iletildi.`
+        : `Hoş geldin, ${name.split(" ")[0]}!`);
       authenticatedUser = user;
     } else {
       const loginKey = normalizeName($("fullName").value);
@@ -1377,48 +1411,6 @@ function signOut() {
   }
 }
 
-async function toggleCheck() {
-  if (state.checkBusy) return;
-  const user = currentUser();
-  if (!user) {
-    openAuth("register");
-    return;
-  }
-
-  state.checkBusy = true;
-  try {
-    const openSession = activeSessionFor(user.id);
-    if (openSession) {
-      const closedSessions = closeActiveSessionsNow(user, Date.now());
-      saveLocal();
-      render();
-      await syncClosedSessions(closedSessions, "Çıkış yapıldı. Çalışma süren kaydedildi.");
-      return;
-    }
-
-    if (!(await checkLocation())) return;
-
-    const session = startMemberSession(user, Date.now());
-    state.activeSessionId = session.id;
-    saveLocal();
-    render();
-
-    const saved = await saveSession(session);
-    toast(
-      saved === false ? "Giriş yapıldı; süre cihazda korundu ancak Firestore eşitlemesi başarısız oldu." : "Atölye girişin kaydedildi. Kolay gelsin!",
-      saved === false
-    );
-  } catch (error) {
-    console.warn("Oturum işlemi tamamlanamadı.", error);
-    saveLocal();
-    setSync("offline", "Cihazda kayıtlı");
-    toast(error?.message || "Oturum işlemi tamamlanamadı.", true);
-  } finally {
-    state.checkBusy = false;
-    render();
-  }
-}
-
 function renderActive() {
   const active = uniqueUsers()
     .filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter)
@@ -1588,9 +1580,17 @@ function renderManagerPanel(now = Date.now()) {
     return;
   }
   list.innerHTML = members.map((user) => {
-    const isFounder = user.id === state.currentUserId || canManageWorkshopLocation(user);
+    const isFounder = canManageWorkshopLocation(user);
+    const captain = isApprovedCaptain(user);
+    const wantsCaptain = user.requestedRole === "captain";
     const active = activeSessionFor(user.id);
     const displayName = user.name || user.nameKey || "İsimsiz kayıt";
+    const roleBadge = isFounder ? "Kurucu" : (captain ? "Onaylı Kaptan" : (wantsCaptain ? "Kaptan Talebi Bekliyor" : "Üye"));
+    const captainButton = isFounder
+      ? ""
+      : captain
+        ? `<button class="manager-action manager-close-action" type="button" data-manager-action="revoke-captain" data-user-id="${esc(user.id)}">Kaptanlığı Al</button>`
+        : `<button class="manager-action manager-close-action" type="button" data-manager-action="approve-captain" data-user-id="${esc(user.id)}">Kaptan Onayla</button>`;
     const closeButton = active
       ? `<button class="manager-action manager-close-action" type="button" data-manager-action="close" data-user-id="${esc(user.id)}">Oturumu Sonlandır</button>`
       : '<span class="manager-inactive-label">Açık oturum yok</span>';
@@ -1598,8 +1598,29 @@ function renderManagerPanel(now = Date.now()) {
     const deleteButton = isFounder
       ? '<button class="manager-action manager-delete-action" type="button" disabled title="Kurucu hesabı silinemez">Kurucu hesabı korunuyor</button>'
       : `<button class="manager-action manager-delete-action" type="button" data-manager-action="delete" data-user-id="${esc(user.id)}">Kaydı Sil</button>`;
-    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(displayName))}</span><div><strong>${esc(displayName)}</strong><span>${esc(user.department || "Birim belirtilmemiş")} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))} · ${esc(clockDuration(sessionClockMs(active, now)))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${resetButton}${deleteButton}</div></article>`;
+    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(displayName))}</span><div><strong>${esc(displayName)}</strong><span>${esc(user.department || "Birim belirtilmemiş")} · ${esc(roleBadge)} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))} · ${esc(clockDuration(sessionClockMs(active, now)))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${captainButton}${closeButton}${resetButton}${deleteButton}</div></article>`;
   }).join("");
+}
+
+async function setCaptainApproval(userId, approved) {
+  if (!canManageWorkshopLocation()) { toast("Bu işlem yalnızca kurucu tarafından yapılabilir.", true); return; }
+  const target = state.managerUsers?.find((item) => item.id === userId) || state.users.find((item) => item.id === userId);
+  if (!target) { toast("Üye kaydı bulunamadı.", true); return; }
+  if (canManageWorkshopLocation(target)) { toast("Kurucu hesabı zaten tam yetkili.", true); return; }
+  const updated = {
+    ...target,
+    captainApproved: Boolean(approved),
+    role: approved ? "captain" : "member",
+    requestedRole: approved ? "captain" : (target.requestedRole === "captain" ? "member" : (target.requestedRole || "member"))
+  };
+  const localIdx = state.users.findIndex((item) => item.id === userId);
+  if (localIdx >= 0) state.users[localIdx] = { ...state.users[localIdx], ...updated };
+  const mgrIdx = state.managerUsers.findIndex((item) => item.id === userId);
+  if (mgrIdx >= 0) state.managerUsers[mgrIdx] = { ...state.managerUsers[mgrIdx], ...updated };
+  saveLocal();
+  await saveUser(updated);
+  render();
+  toast(approved ? `${updated.name} kaptan olarak onaylandı.` : `${updated.name} kaptanlığı alındı.`);
 }
 
 async function resetManagedUserTime(userId) {
@@ -1862,6 +1883,8 @@ function boot() {
     const { managerAction, userId } = button.dataset;
     button.disabled = true;
     const action = managerAction === "refresh" ? refreshManagerUsers(true)
+      : managerAction === "approve-captain" ? setCaptainApproval(userId, true)
+      : managerAction === "revoke-captain" ? setCaptainApproval(userId, false)
       : managerAction === "reset-time" ? resetManagedUserTime(userId)
       : managerAction === "delete" ? deleteManagedUser(userId)
       : managerAction === "close" ? terminateManagedSessions(userId)
