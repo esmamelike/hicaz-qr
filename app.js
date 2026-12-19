@@ -13,6 +13,21 @@ const MAX_MESAFE_METRE = 100;
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
 const LOCATION_CHECK_INTERVAL_MS = 30000;
+const HEARTBEAT_INTERVAL_MS = 60000;
+const SESSION_STALE_MS = 5 * 60 * 1000;
+const AUTO_START_MIN_INTERVAL_MS = 20000;
+const SERVER_READ_TIMEOUT_MS = 5000;
+const SERVER_WRITE_TIMEOUT_MS = 15000;
+
+function withTimeout(promise, ms, label = "timeout") {
+  return new Promise((resolve, reject) => {
+    const handle = setTimeout(() => reject(new Error(label)), ms);
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(handle); resolve(value); },
+      (error) => { clearTimeout(handle); reject(error); }
+    );
+  });
+}
 
 const STORAGE_KEY = "hicazAtolye_v1";
 const DEVICE_ID_KEY = "hicazAtolye_deviceId";
@@ -67,7 +82,10 @@ const state = {
   locationMonitorHandle: null,
   managerRefreshPromise: null,
   managerRefreshError: "",
-  managerLastRefresh: 0
+  managerLastRefresh: 0,
+  dirtySessionIds: new Set(),
+  lastAutoStartAttemptAt: 0,
+  heartbeatHandle: null
 };
 
 const RETIRED_USER_IDS = ["57275721-4ce6-4b23-b78a-57741027f086", "a5cff2a2-f789-42a1-bf22-afca68f4d242"];
@@ -133,9 +151,9 @@ function canonicalizeProfiles(profiles = state.users) {
   for (const [, group] of groups) {
     group.sort((a, b) =>
       score(b) - score(a) ||
-      Number(b.id === state.currentUserId) - Number(a.id === state.currentUserId) ||
       Number(Boolean(b.pinHash)) - Number(Boolean(a.pinHash)) ||
-      (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0)
+      (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0) ||
+      String(a.id).localeCompare(String(b.id))
     );
     const winner = { ...group[0] };
     canonical.push(winner);
@@ -184,8 +202,12 @@ const toValidDate = (value) => {
   return date && Number.isFinite(date.getTime()) ? date : null;
 };
 const sessionStartMs = (session) => {
-  const date = safeDateOrNull(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
-  return date ? date.getTime() : NaN;
+  for (const candidate of [session?.startedAt, session?.startTime, session?.sessionStartTime]) {
+    if (candidate == null || candidate === "" || candidate === 0) continue;
+    const date = safeDateOrNull(candidate);
+    if (date) return date.getTime();
+  }
+  return NaN;
 };
 const formatTime = (value) => {
   const date = safeDateOrNull(value);
@@ -234,9 +256,11 @@ const clockDuration = (ms) => {
 function sessionFingerprint(session) {
   const start = sessionStartMs(session);
   const endDate = session.endedAt ? safeDateOrNull(session.endedAt) : null;
-  const end = endDate ? endDate.getTime() : "active";
+  const end = endDate ? endDate.getTime() : (session.endedAt ? "closed" : "active");
   const summary = isMemberSummary(session);
-  return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? JSON.stringify(session.dailyTotals || {}) : ""}`;
+  const daily = session.dailyTotals && typeof session.dailyTotals === "object" ? session.dailyTotals : {};
+  const sortedDaily = JSON.stringify(Object.keys(daily).sort().map((key) => [key, Number(daily[key]) || 0]));
+  return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? sortedDaily : ""}`;
 }
 function deduplicateSessions(sessions) {
   const seen = new Set();
@@ -253,11 +277,13 @@ function deduplicateSessions(sessions) {
   }
   return result;
 }
-const activeSessionsFor = (userId) => userId
-  ? state.sessions
-      .filter((item) => item.userId === userId && !item.endedAt && item.activeSession !== false && item.isInside !== false && Number.isFinite(sessionStartMs(item)))
-      .sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b))
-  : [];
+const activeSessionsFor = (userId) => {
+  if (!userId) return [];
+  const target = canonicalUserId(userId);
+  return state.sessions
+    .filter((item) => item && canonicalUserId(item.userId) === target && !item.endedAt && item.activeSession !== false && item.isInside !== false && Number.isFinite(sessionStartMs(item)))
+    .sort((a, b) => Number(isMemberSummary(b)) - Number(isMemberSummary(a)) || sessionStartMs(a) - sessionStartMs(b));
+};
 const activeSessionFor = (userId) => activeSessionsFor(userId)[0] || null;
 const activeSession = () => {
   const session = activeSessionFor(state.currentUserId);
@@ -270,7 +296,7 @@ function readLocal() {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
     state.users = Array.isArray(saved.users) ? saved.users : [];
     state.users.forEach((user) => { delete user.email; delete user.emailKey; });
-    state.sessions = Array.isArray(saved.sessions) ? saved.sessions : [];
+    state.sessions = Array.isArray(saved.sessions) ? saved.sessions.filter((session) => session && typeof session === "object" && session.id) : [];
     state.rememberMe = saved.rememberMe !== false;
     state.currentUserId = state.rememberMe ? (saved.currentUserId || null) : null;
     state.knownRemoteUserIds = new Set(saved.knownRemoteUserIds || []);
@@ -295,24 +321,33 @@ function readLocal() {
     const savedActiveUserId = savedActive?.userId || (saved.isInside ? state.currentUserId || state.deviceOwnerId : null);
     const savedActiveDate = toValidDate(saved.sessionStartTime ?? savedActive?.sessionStartTime ?? savedActive?.startedAt ?? savedActive?.startTime);
     const savedActiveStart = savedActiveDate ? savedActiveDate.getTime() : NaN;
-    if ((saved.isInside || savedActive?.isInside || savedActive?.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
+    if (savedActive && (saved.isInside || savedActive.isInside || savedActive.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
       !state.sessions.some((session) => session.userId === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
-      state.sessions.push({
-        ...savedActive,
-        id: savedActive.id || memberSessionId(savedActiveUserId),
-        userId: savedActiveUserId,
-        startedAt: savedActiveStart,
-        startTime: savedActiveStart,
-        sessionStartTime: savedActiveStart,
-        sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(savedActiveDate),
-        recordType: "member-summary",
-        totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
-        dailyTotals: savedActive.dailyTotals || {},
-        endedAt: null,
-        activeSession: true,
-        isInside: true
-      });
+      const revivedId = savedActive.id || memberSessionId(savedActiveUserId);
+      const existingIndex = state.sessions.findIndex((session) => session.id === revivedId);
+      const existing = existingIndex >= 0 ? state.sessions[existingIndex] : null;
+      const existingStart = existing ? sessionStartMs(existing) : NaN;
+      if (!existing || !Number.isFinite(existingStart) || existingStart < savedActiveStart) {
+        const revived = {
+          ...savedActive,
+          id: revivedId,
+          userId: savedActiveUserId,
+          startedAt: savedActiveStart,
+          startTime: savedActiveStart,
+          sessionStartTime: savedActiveStart,
+          sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(savedActiveDate),
+          recordType: "member-summary",
+          totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
+          dailyTotals: savedActive.dailyTotals || {},
+          endedAt: null,
+          activeSession: true,
+          isInside: true
+        };
+        if (existing) state.sessions[existingIndex] = { ...existing, ...revived };
+        else state.sessions.push(revived);
+      }
     }
+    state.sessions.forEach((session) => normalizeSessionTimes(session));
     canonicalizeProfiles();
     state.sessions = deduplicateSessions(state.sessions);
     saveLocal();
@@ -378,9 +413,9 @@ function saveLocal() {
   }
 }
 
-function mergeRemoteUsers(remoteUsers) {
+function mergeRemoteUsers(remoteUsers, { fromCache = false } = {}) {
   const remoteIds = new Set(remoteUsers.map((user) => user.id));
-  state.knownRemoteUserIds.forEach((id) => {
+  if (!fromCache) state.knownRemoteUserIds.forEach((id) => {
     if (remoteIds.has(id)) return;
     const local = state.users.find((user) => user.id === id);
     if (!local) return;
@@ -421,7 +456,7 @@ function mergeRemoteUsers(remoteUsers) {
       deviceId: remote.deviceId || local?.deviceId || ""
     };
   });
-  state.sessions.filter((session) => oldSessionOwners.has(session.id) && oldSessionOwners.get(session.id) !== session.userId).forEach((session) => saveSession(session));
+  state.sessions.filter((session) => oldSessionOwners.has(session.id) && oldSessionOwners.get(session.id) !== session.userId).forEach((session) => reassignSessionOwner(session));
   const remoteCanonicalIds = new Set(state.users.map((user) => user.id));
   const cleanedRemote = state.users
     .filter((user) => !state.deletedUserIds.has(user.id) && !state.pendingUserDeletes.has(user.id))
@@ -436,76 +471,213 @@ function mergeRemoteUsers(remoteUsers) {
 
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value === "string" && /^\d{10,}$/.test(value.trim())) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : 0;
+  }
   const parsed = safeDateOrNull(value);
   return parsed ? parsed.getTime() : 0;
 }
+const sessionStartOrZero = (session) => {
+  const start = sessionStartMs(session);
+  return Number.isFinite(start) ? start : 0;
+};
+function sessionLastSeenMs(session) {
+  return Math.max(sessionUpdatedAtMs(session), sessionStartOrZero(session));
+}
 
-function mergeRemoteSessions(remoteSessions) {
+// Tarih alanlarını (startedAt / endedAt / updatedAt) tek biçime (ms sayısı veya null) getirir.
+// Bozuk alanlar "Invalid time value" hatası üretmesin ve oturum yanlışlıkla yeniden açılmasın diye
+// endedAt dolu ama okunamıyorsa oturum KAPALI sayılır.
+function normalizeSessionTimes(session) {
+  if (!session || typeof session !== "object") return session;
+  const updatedAt = sessionUpdatedAtMs(session);
+  if (updatedAt > 0) session.updatedAt = updatedAt; else delete session.updatedAt;
+
+  let startMs = NaN;
+  for (const candidate of [session.startedAt, session.startTime, session.sessionStartTime]) {
+    if (candidate == null || candidate === "" || candidate === 0) continue;
+    const date = safeDateOrNull(candidate);
+    if (date) { startMs = date.getTime(); break; }
+  }
+  if (Number.isFinite(startMs)) {
+    session.startedAt = startMs;
+    session.startTime = startMs;
+  } else {
+    delete session.startedAt;
+    delete session.startTime;
+  }
+
+  if (!session.endedAt) {
+    session.endedAt = null;
+  } else {
+    const endDate = safeDateOrNull(session.endedAt);
+    if (endDate) session.endedAt = endDate.getTime();
+    else session.endedAt = Number.isFinite(startMs) ? Math.max(startMs, updatedAt || startMs) : (updatedAt || Date.now());
+    if (Number.isFinite(startMs) && session.endedAt < startMs) session.endedAt = startMs;
+  }
+
+  const open = !session.endedAt && Number.isFinite(startMs);
+  session.activeSession = open;
+  session.isInside = open;
+  session.sessionStartTime = open ? startMs : null;
+  if (!session.endedAt) delete session.durationMs;
+  if (Number.isFinite(startMs)) session.sessionDate = open ? localDateKey(startMs) : (session.sessionDate || localDateKey(startMs));
+
+  if (isMemberSummary(session)) {
+    session.recordType = "member-summary";
+    session.totalMs = Math.max(0, Number(session.totalMs) || 0);
+    const daily = {};
+    if (session.dailyTotals && typeof session.dailyTotals === "object") {
+      for (const [dayKey, dayMs] of Object.entries(session.dailyTotals)) {
+        const numeric = Number(dayMs);
+        if (dayKey && Number.isFinite(numeric) && numeric >= 0) daily[dayKey] = numeric;
+      }
+    }
+    session.dailyTotals = daily;
+  }
+  return session;
+}
+
+function prepareRemoteSession(raw) {
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  const session = { ...raw };
+  const wasSummary = isMemberSummary(session);
+  if (session.userId) session.userId = canonicalUserId(session.userId);
+  if (wasSummary) session.recordType = "member-summary";
+  return normalizeSessionTimes(session);
+}
+
+// Yerel ve uzak kaydı birleştirir. Karar updatedAt'e (nabız yüzünden değişir) değil, oturumun
+// kendisine göre verilir: daha yeni başlangıç kazanır; aynı başlangıçta kapalı kayıt açık kaydı geçer.
+// Böylece Firestore'da silinen endedAt alanı yerelden geri taşınamaz.
+function reconcileSession(local, remote) {
+  if (!local) return { session: remote, push: false };
+  normalizeSessionTimes(local);
+  const localStart = sessionStartMs(local);
+  const remoteStart = sessionStartMs(remote);
+  const localUpdated = sessionUpdatedAtMs(local);
+  const remoteUpdated = sessionUpdatedAtMs(remote);
+  const localHasStart = Number.isFinite(localStart);
+  const remoteHasStart = Number.isFinite(remoteStart);
+
+  let preferLocal;
+  if (localHasStart && remoteHasStart) {
+    if (localStart !== remoteStart) preferLocal = localStart > remoteStart;
+    else if (Boolean(local.endedAt) !== Boolean(remote.endedAt)) preferLocal = Boolean(local.endedAt);
+    else preferLocal = localUpdated > remoteUpdated;
+  } else if (localHasStart !== remoteHasStart) {
+    preferLocal = localHasStart;
+  } else {
+    preferLocal = localUpdated > remoteUpdated;
+  }
+
+  const base = preferLocal ? local : remote;
+  const other = preferLocal ? remote : local;
+  const result = { ...other, ...base, endedAt: base.endedAt ?? null };
+  if ("durationMs" in base) result.durationMs = base.durationMs; else delete result.durationMs;
+  const updatedAt = Math.max(localUpdated, remoteUpdated);
+  if (updatedAt > 0) result.updatedAt = updatedAt; else delete result.updatedAt;
+
+  if (localHasStart && localStart === remoteStart && isMemberSummary(local) && isMemberSummary(remote)) {
+    result.totalMs = Math.max(0, Number(local.totalMs) || 0, Number(remote.totalMs) || 0);
+    const daily = { ...(remote.dailyTotals || {}) };
+    for (const [day, value] of Object.entries(local.dailyTotals || {})) {
+      daily[day] = Math.max(0, Number(daily[day]) || 0, Number(value) || 0);
+    }
+    result.dailyTotals = daily;
+  }
+  return { session: result, push: sessionFingerprint(result) !== sessionFingerprint(remote) };
+}
+
+function applyRemoteSession(rawRemote) {
+  const remote = prepareRemoteSession(rawRemote);
+  if (!remote || state.deletedSessionIds.has(remote.id) || state.pendingSessionDeletes.has(remote.id)) return null;
+  const index = state.sessions.findIndex((item) => item.id === remote.id);
+  const { session, push } = reconcileSession(index >= 0 ? state.sessions[index] : null, remote);
+  if (index >= 0) state.sessions[index] = session; else state.sessions.unshift(session);
+  state.knownRemoteSessionIds.add(remote.id);
+  saveLocal();
+  if (push && !isZeroDurationSession(session)) void saveSession(session);
+  return session;
+}
+
+// Oturum başlatmadan / QR ile çıkış yapmadan önce kullanıcının özet kaydını sunucudan okur.
+// Böylece başka cihazda zaten açık olan oturum görülür; eski yerel kopya yeni oturumu ezmez.
+async function refreshOwnSummaryFromServer(user) {
+  if (!user?.id || !state.firebaseReady || typeof state.firestore?.getDocFromServer !== "function") return false;
+  try {
+    const { doc, getDocFromServer } = state.firestore;
+    const ids = new Set([memberSessionId(user.id)]);
+    Object.keys(state.userIdAliases).forEach((oldId) => {
+      if (canonicalUserId(oldId) === user.id) ids.add(memberSessionId(oldId));
+    });
+    for (const id of ids) {
+      if (state.deletedSessionIds.has(id) || state.pendingSessionDeletes.has(id)) continue;
+      const snapshot = await withTimeout(getDocFromServer(doc(dbCollection("sessions"), id)), SERVER_READ_TIMEOUT_MS, "server-read-timeout");
+      if (snapshot.exists()) applyRemoteSession({ id: snapshot.id, ...snapshot.data() });
+    }
+    return true;
+  } catch (error) {
+    console.warn("Sunucudaki oturum kaydı okunamadı; yerel kayıt kullanılacak.", error?.message || error);
+    return false;
+  }
+}
+
+function mergeRemoteSessions(remoteSessions, { fromCache = false } = {}) {
   const localById = new Map(state.sessions.map((session) => [session.id, session]));
-  const remoteIds = new Set(remoteSessions.map((session) => session.id));
+  const remoteIds = new Set();
   const seenFingerprints = new Set();
-  const sessionsToSync = [];
+  const sessionsToSync = new Map();
+  const merged = [];
 
-  const visibleRemote = remoteSessions
-    .map((session) => canonicalUserId(session.userId) !== session.userId
-      ? { ...session, userId: canonicalUserId(session.userId) }
-      : session)
-    .filter((session) => {
-      const fingerprint = sessionFingerprint(session);
+  for (const rawRemote of remoteSessions) {
+    try {
+      if (!rawRemote?.id) continue;
+      remoteIds.add(rawRemote.id);
+      const remote = prepareRemoteSession(rawRemote);
+      if (!remote) continue;
+      const fingerprint = sessionFingerprint(remote);
       if (seenFingerprints.has(fingerprint)) {
-        state.deletedSessionIds.add(session.id);
-        state.pendingSessionDeletes.add(session.id);
-        return false;
+        state.deletedSessionIds.add(remote.id);
+        state.pendingSessionDeletes.add(remote.id);
+        continue;
       }
       seenFingerprints.add(fingerprint);
-      return !state.deletedSessionIds.has(session.id) && !state.pendingSessionDeletes.has(session.id);
-    });
-
-  const merged = visibleRemote.map((remote) => {
-    const local = localById.get(remote.id);
-    if (!local) return remote;
-
-    const localVersion = sessionUpdatedAtMs(local);
-    const remoteVersion = sessionUpdatedAtMs(remote);
-
-    if (remoteVersion > localVersion) return { ...local, ...remote };
-    if (localVersion > remoteVersion) { sessionsToSync.push(local); return local; }
-    if (local.endedAt && !remote.endedAt) { sessionsToSync.push(local); return local; }
-
-    if (isMemberSummary(local) && isMemberSummary(remote)) {
-      const localTotal = Math.max(0, Number(local.totalMs) || 0);
-      const remoteTotal = Math.max(0, Number(remote.totalMs) || 0);
-      const mergedDailyTotals = { ...(remote.dailyTotals || {}) };
-      for (const [day, value] of Object.entries(local.dailyTotals || {})) {
-        mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
-      }
-      if (localTotal > remoteTotal) {
-        const winner = { ...remote, ...local, totalMs: localTotal, dailyTotals: mergedDailyTotals };
-        sessionsToSync.push(winner);
-        return winner;
-      }
-      return { ...local, ...remote, totalMs: remoteTotal, dailyTotals: mergedDailyTotals };
+      if (state.deletedSessionIds.has(remote.id) || state.pendingSessionDeletes.has(remote.id)) continue;
+      const { session, push } = reconcileSession(localById.get(remote.id) || null, remote);
+      merged.push(session);
+      if (push) sessionsToSync.set(session.id, session);
+    } catch (error) {
+      console.warn("Bozuk oturum kaydı atlandı:", rawRemote?.id, error);
     }
-    return { ...local, ...remote };
-  });
+  }
 
-  const localOnly = state.sessions.filter((session) =>
-    !remoteIds.has(session.id) &&
-    !state.deletedSessionIds.has(session.id) &&
-    !state.pendingSessionDeletes.has(session.id) &&
-    state.users.some((user) => user.id === canonicalUserId(session.userId))
-  );
+  const localOnly = [];
+  for (const session of state.sessions) {
+    if (remoteIds.has(session.id)) continue;
+    if (state.deletedSessionIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) continue;
+    if (!state.users.some((user) => user.id === canonicalUserId(session.userId))) continue;
+    // Daha önce sunucuda görülen ama artık olmayan kayıt başka yerden silinmiştir; geri yazılmaz.
+    if (!fromCache && state.knownRemoteSessionIds.has(session.id)) {
+      state.knownRemoteSessionIds.delete(session.id);
+      continue;
+    }
+    localOnly.push(session);
+    sessionsToSync.set(session.id, session);
+  }
 
-  sessionsToSync.push(...localOnly);
   state.knownRemoteSessionIds = new Set([...state.knownRemoteSessionIds, ...remoteIds]);
-  state.sessions = deduplicateSessions([...merged, ...localOnly]).sort((a, b) => sessionStartMs(b) - sessionStartMs(a));
+  state.sessions = deduplicateSessions([...merged, ...localOnly]).sort((a, b) => sessionStartOrZero(b) - sessionStartOrZero(a));
   saveLocal();
 
-  const uniqueWrites = new Map(sessionsToSync.map((session) => [session.id, session]));
-  uniqueWrites.forEach((session) => {
-    if (!isZeroDurationSession(session) && !state.pendingSessionDeletes.has(session.id)) {
+  sessionsToSync.forEach((session) => {
+    if (isZeroDurationSession(session) || state.pendingSessionDeletes.has(session.id) || state.deletedSessionIds.has(session.id)) return;
+    try {
       void saveSession(session);
+    } catch (error) {
+      console.warn("Oturum eşitlemeye alınamadı:", session.id, error);
     }
   });
 }
@@ -557,17 +729,16 @@ async function connectFirebase() {
     setSync("", "Firestore'a bağlı");
     const { collection, query, onSnapshot, orderBy } = dbSdk;
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "users"), orderBy("name")), (snapshot) => {
+      const fromCache = Boolean(snapshot.metadata?.fromCache);
       try {
-        mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-        state.usersSnapshotReady = true;
-        refreshAfterRemoteSnapshot();
-        void tryAutoStartSessionOnVisit();
-        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+        mergeRemoteUsers(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })), { fromCache });
+        if (!fromCache) setSync("", "Firestore'a bağlı");
       } catch (error) {
         console.error("Firestore user snapshot failed:", error);
+      } finally {
         state.usersSnapshotReady = true;
-        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       }
+      afterRemoteSnapshot();
     }, (error) => {
       console.error(error);
       state.usersSnapshotReady = true;
@@ -575,16 +746,17 @@ async function connectFirebase() {
       void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
     });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
+      const fromCache = Boolean(snapshot.metadata?.fromCache);
       try {
-        mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
-        state.sessionsSnapshotReady = true;
-        state.firebaseConnecting = false;
-        refreshAfterRemoteSnapshot();
-        void tryAutoStartSessionOnVisit();
-        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+        mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })), { fromCache });
+        if (!fromCache) setSync("", "Firestore'a bağlı");
       } catch (error) {
         console.error("Firestore session snapshot failed:", error);
+      } finally {
+        state.sessionsSnapshotReady = true;
+        state.firebaseConnecting = false;
       }
+      afterRemoteSnapshot();
     }, (error) => {
       console.error(error);
       state.sessionsSnapshotReady = true;
@@ -643,26 +815,34 @@ function reconcileCurrentUser() {
 }
 function dbCollection(type) { return state.firestore.collection(state.db, "teams", TEAM_ID, type); }
 function saveUser(user) {
+  if (!user?.id) return Promise.resolve(false);
   if (!state.firebaseReady) {
     state.pendingUserWrites.add(user.id);
     saveLocal();
     return Promise.resolve(false);
   }
-  const { doc, setDoc } = state.firestore;
+  const name = user.name || cleanDisplayName(user.name);
+  const nameKey = user.nameKey || normalizeName(user.name);
+  if (!name || !nameKey || !DEPARTMENTS.includes(user.department)) {
+    console.warn("Eksik profil Firestore'a yazılmadı:", user.id);
+    return Promise.resolve(false);
+  }
+  const { doc, setDoc, deleteField } = state.firestore;
+  const payload = {
+    name,
+    nameKey,
+    email: deleteField(),
+    emailKey: deleteField(),
+    department: user.department,
+    requestedRole: user.requestedRole || "member",
+    captainApproved: Boolean(user.captainApproved),
+    role: user.captainApproved ? "captain" : (user.role || "member")
+  };
+  if (user.deviceId) payload.deviceId = user.deviceId;
+  if (user.pinHash) payload.pinHash = user.pinHash;
+  if (user.createdAt) payload.createdAt = user.createdAt;
   return enqueueWrite(() =>
-    setDoc(doc(dbCollection("users"), user.id), {
-      name: user.name,
-      nameKey: user.nameKey,
-      email: state.firestore.deleteField(),
-      emailKey: state.firestore.deleteField(),
-      deviceId: user.deviceId || "",
-      department: user.department,
-      requestedRole: user.requestedRole || "member",
-      captainApproved: Boolean(user.captainApproved),
-      role: user.captainApproved ? "captain" : (user.role || "member"),
-      pinHash: user.pinHash,
-      createdAt: user.createdAt
-    }, { merge: true }).then(() => true)
+    setDoc(doc(dbCollection("users"), user.id), payload, { merge: true }).then(() => true)
   ).then((saved) => {
     if (saved) state.pendingUserWrites.delete(user.id);
     saveLocal();
@@ -670,35 +850,34 @@ function saveUser(user) {
   });
 }
 
-function saveSession(session) {
-  if (!session?.id || !session.userId) return Promise.resolve(false);
-  if (!state.firebaseReady) {
-    saveLocal();
-    return Promise.resolve(false);
-  }
-  const { doc, setDoc, deleteField, Timestamp } = state.firestore;
-  const rawUpdatedAt = Number(session.updatedAt);
-  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
+// Oturumu Firestore'a yazılacak biçime çevirir. Tarihler önce doğrulanır; geçersiz değer asla Timestamp'e verilmez.
+function buildSessionPayload(session) {
+  normalizeSessionTimes(session);
+  const { deleteField, Timestamp } = state.firestore;
+  const toTimestamp = (ms) => Timestamp.fromMillis(ms);
+
+  let updatedAt = sessionUpdatedAtMs(session);
+  if (!(updatedAt > 0)) updatedAt = Date.now();
   session.updatedAt = updatedAt;
 
-  const startDate = toValidDate(session.startedAt ?? session.startTime ?? session.sessionStartTime) || new Date(updatedAt);
-  const startMs = startDate.getTime();
-  const endDate = session.endedAt ? toValidDate(session.endedAt) : null;
-  const isClosed = Boolean(endDate);
-  const toFsTimestamp = (date) => (typeof Timestamp?.fromDate === "function" ? Timestamp.fromDate(date) : date);
+  let startMs = sessionStartMs(session);
+  if (!Number.isFinite(startMs)) startMs = updatedAt;
+  const endMs = session.endedAt ? Math.max(Number(session.endedAt), startMs) : NaN;
+  const isClosed = Number.isFinite(endMs);
 
   const data = {
     userId: session.userId,
-    startedAt: toFsTimestamp(startDate),
-    startTime: toFsTimestamp(startDate),
+    startedAt: toTimestamp(startMs),
+    startTime: toTimestamp(startMs),
     updatedAt,
     activeSession: !isClosed,
     isInside: !isClosed,
     sessionStartTime: isClosed ? null : startMs
   };
   if (isClosed) {
-    data.endedAt = toFsTimestamp(endDate);
-    data.durationMs = Math.max(0, Number(session.durationMs) || 0);
+    const durationRaw = Number(session.durationMs);
+    data.endedAt = toTimestamp(endMs);
+    data.durationMs = Number.isFinite(durationRaw) && durationRaw >= 0 ? durationRaw : Math.max(0, endMs - startMs);
   } else {
     data.endedAt = deleteField();
     data.durationMs = deleteField();
@@ -715,16 +894,100 @@ function saveSession(session) {
     }
     data.dailyTotals = cleanDailyTotals;
   }
+  return data;
+}
+
+function writeSessionDocument(session) {
+  const { doc, setDoc } = state.firestore;
+  const payload = buildSessionPayload(session);
+  return withTimeout(setDoc(doc(dbCollection("sessions"), session.id), payload, { merge: true }), SERVER_WRITE_TIMEOUT_MS, "session-write-timeout");
+}
+
+function saveSession(session) {
+  if (!session?.id || !session.userId) return Promise.resolve(false);
+  state.dirtySessionIds.add(session.id);
+  if (!state.firebaseReady) {
+    saveLocal();
+    return Promise.resolve(false);
+  }
+  let payload;
+  try {
+    payload = buildSessionPayload(session);
+  } catch (error) {
+    console.warn("Oturum kaydı hazırlanamadı; yerel kayıt korunuyor.", session.id, error);
+    saveLocal();
+    return Promise.resolve(false);
+  }
+  const { doc, setDoc } = state.firestore;
   return enqueueWrite(() =>
-    setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })
-      .then(() => { setSync("", "Firestore'a bağlı"); return true; })
+    withTimeout(setDoc(doc(dbCollection("sessions"), session.id), payload, { merge: true }), SERVER_WRITE_TIMEOUT_MS, "session-write-timeout")
+      .then(() => { state.dirtySessionIds.delete(session.id); setSync("", "Firestore'a bağlı"); return true; })
       .catch((error) => {
         console.warn("Oturum cihazda kayıtlı; Firestore eşitlemesi yapılamadı.", error);
+        state.dirtySessionIds.add(session.id);
         setSync("offline", "Cihazda kayıtlı");
         saveLocal();
         return false;
       })
   );
+}
+
+async function flushDirtySessions() {
+  if (!state.firebaseReady || !state.dirtySessionIds.size) return;
+  for (const id of [...state.dirtySessionIds]) {
+    const session = state.sessions.find((item) => item.id === id);
+    if (!session || state.deletedSessionIds.has(id) || state.pendingSessionDeletes.has(id) || (isZeroDurationSession(session) && !isMemberSummary(session))) {
+      state.dirtySessionIds.delete(id);
+      continue;
+    }
+    await saveSession(session);
+  }
+}
+
+// Açık oturumun "canlı" olduğunu göstermek için yalnızca updatedAt alanını günceller.
+// Başka cihaz bu oturumu görüp sahiplenir; kimse canlı oturumu "eski" sanıp kapatmaz.
+async function sendHeartbeat() {
+  const user = currentUser();
+  if (!user || !state.firebaseReady) return false;
+  const openSessions = activeSessionsFor(user.id);
+  if (!openSessions.length) return false;
+  const now = Date.now();
+  openSessions.forEach((session) => { session.updatedAt = now; });
+  saveLocal();
+  const { doc, updateDoc } = state.firestore;
+  const results = await Promise.all(openSessions.map((session) => enqueueWrite(() =>
+    withTimeout(updateDoc(doc(dbCollection("sessions"), session.id), { updatedAt: now }), SERVER_WRITE_TIMEOUT_MS, "heartbeat-timeout")
+      .then(() => true)
+      .catch((error) => {
+        if (error?.code === "not-found") return writeSessionDocument(session).then(() => true);
+        throw error;
+      })
+  )));
+  return results.every(Boolean);
+}
+
+// Takma ad (alias) yüzünden sahibi değişen oturumda yalnızca userId güncellenir; yerel (eski olabilen) kopya tümüyle yazılmaz.
+function reassignSessionOwner(session) {
+  if (!state.firebaseReady || !session?.id || !session.userId) return Promise.resolve(false);
+  const { doc, updateDoc } = state.firestore;
+  return enqueueWrite(() =>
+    updateDoc(doc(dbCollection("sessions"), session.id), { userId: session.userId })
+      .then(() => true)
+      .catch((error) => {
+        if (error?.code === "not-found") return false;
+        throw error;
+      })
+  );
+}
+
+function afterRemoteSnapshot() {
+  try {
+    refreshAfterRemoteSnapshot();
+  } catch (error) {
+    console.error("Ekran yenilenemedi:", error);
+  }
+  void tryAutoStartSessionOnVisit();
+  void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
 }
 
 function isZeroDurationSession(session, now = Date.now()) {
@@ -840,6 +1103,26 @@ async function createUserIfAbsent(user) {
   return result;
 }
 
+async function startSessionIfFree(user) {
+  await refreshOwnSummaryFromServer(user);
+  if (state.currentUserId !== user.id) return null;
+  if (activeSessionFor(user.id)) {
+    // Oturum başka bir cihazda zaten açık: yeni oturum başlatma, mevcut olanı sahiplen.
+    void sendHeartbeat().catch(() => {});
+    render();
+    return null;
+  }
+  const startedAt = Date.now();
+  const session = startMemberSession(user, startedAt);
+  state.activeSessionId = session.id;
+  state.outsideLocationSamples = 0;
+  state.lastLocationCheckAt = startedAt;
+  saveLocal();
+  render();
+  const saved = await saveSession(session);
+  return { session, saved };
+}
+
 async function afterAuthenticatedSessionStart(user) {
   state.qrResultMessage = "";
   saveLocal();
@@ -848,38 +1131,42 @@ async function afterAuthenticatedSessionStart(user) {
     await toggleQRSession().catch((error) => console.error("QR session start failed:", error));
     return;
   }
-  if (!activeSessionFor(user.id) && state.locationReady && state.location) {
-    const allowed = await checkLocation({ silent: false });
-    if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
-      const startedAt = Date.now();
-      const session = startMemberSession(user, startedAt);
-      state.activeSessionId = session.id;
-      saveLocal();
+  try {
+    await closeLeftoverSessionOnLogin(user);
+    if (state.currentUserId !== user.id) return;
+    if (activeSessionFor(user.id)) {
       render();
-      const saved = await saveSession(session);
-      toast(saved === false ? "Giriş yapıldı; süre cihazda korundu." : "Atölye oturumun başlatıldı.");
+      void sendHeartbeat().catch(() => {});
+      return;
     }
+    if (state.locationReady && state.location) {
+      const allowed = await checkLocation({ silent: false });
+      if (allowed && state.currentUserId === user.id) {
+        const result = await startSessionIfFree(user);
+        if (result) toast(result.saved === false ? "Giriş yapıldı; süre cihazda korundu." : "Atölye oturumun başlatıldı.");
+      }
+    }
+  } catch (error) {
+    console.warn("Giriş sonrası oturum işlemi tamamlanamadı:", error);
   }
 }
 
-async function tryAutoStartSessionOnVisit() {
+async function tryAutoStartSessionOnVisit({ force = false } = {}) {
   if (state.qrEntryPending || state.autoStartBusy || state.checkBusy) return;
   if (state.firebaseConnecting || (state.firebaseReady && (!state.usersSnapshotReady || !state.sessionsSnapshotReady || !state.locationReady))) return;
   if (!state.locationReady || !state.location) return;
   const user = currentUser();
   if (!user || activeSessionFor(user.id)) return;
+  const now = Date.now();
+  if (!force && now - state.lastAutoStartAttemptAt < AUTO_START_MIN_INTERVAL_MS) return;
+  state.lastAutoStartAttemptAt = now;
 
   state.autoStartBusy = true;
   try {
     const allowed = await checkLocation({ silent: true });
-    if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
-      const startedAt = Date.now();
-      const session = startMemberSession(user, startedAt);
-      state.activeSessionId = session.id;
-      saveLocal();
-      render();
-      const saved = await saveSession(session);
-      toast(saved === false ? "Oturumun başlatıldı; süre cihazda korundu." : "Atölye oturumun başlatıldı.");
+    if (allowed && state.currentUserId === user.id) {
+      const result = await startSessionIfFree(user);
+      if (result) toast(result.saved === false ? "Oturumun başlatıldı; süre cihazda korundu." : "Atölye oturumun başlatıldı.");
     }
   } catch (error) {
     console.warn("Otomatik oturum başlatılamadı:", error);
@@ -895,7 +1182,6 @@ function useExistingUser(user) {
   state.rememberMe = true;
   $("rememberMe").checked = true;
   state.deviceOwnerId = user.id;
-  closeLeftoverSessionOnLogin(user);
   state.activeSessionId = activeSessionFor(user.id)?.id || null;
   saveLocal();
   toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
@@ -1041,7 +1327,6 @@ async function handleAuth(event) {
       state.rememberMe = $("rememberMe").checked;
       state.currentUserId = user.id;
       state.deviceOwnerId = user.id;
-      closeLeftoverSessionOnLogin(user);
       state.activeSessionId = activeSessionFor(user.id)?.id || null;
       saveLocal();
       toast(`Tekrar hoş geldin, ${user.name.split(" ")[0]}!`);
@@ -1182,6 +1467,8 @@ async function toggleQRSession() {
 
   try {
     const user = currentUser();
+    await refreshOwnSummaryFromServer(user);
+    if (currentUser()?.id !== user.id) return false;
     const existing = activeSessionFor(user.id);
     if (existing) {
       const closedSessions = closeActiveSessionsNow(user, Date.now());
@@ -1240,12 +1527,21 @@ function setQrSessionMarker(value) {
   try { sessionStorage.setItem(qrSessionMarkerKey(), value); }
   catch (error) { console.warn("QR tek-sefer durumu kaydedilemedi:", error); }
 }
-function closeLeftoverSessionOnLogin(user) {
-  if (!user || state.qrEntryPending) return;
-  const closedSessions = closeActiveSessionsNow(user);
-  if (!closedSessions.length) return;
+async function closeLeftoverSessionOnLogin(user) {
+  if (!user || state.qrEntryPending) return [];
+  await refreshOwnSummaryFromServer(user);
+  if (state.currentUserId !== user.id) return [];
+  const now = Date.now();
+  // Yalnızca bu hesaba ait ve uzun süredir nabız göndermeyen (terk edilmiş) oturumlar kapatılır.
+  // Başka cihazda canlı olan oturum ve başka hesapların oturumları asla kapatılmaz.
+  const leftovers = activeSessionsFor(user.id).filter((session) => now - sessionLastSeenMs(session) > SESSION_STALE_MS);
+  if (!leftovers.length) return [];
+  const closedSessions = closeSessionsNow(leftovers, now);
+  if (!closedSessions.length) return [];
   saveLocal();
+  render();
   void syncClosedSessions(closedSessions, "Önceki açık oturum kapatıldı ve süre kaydedildi.").catch((error) => console.error("Eski oturum eşitlenemedi:", error));
+  return closedSessions;
 }
 const QR_CLOSE_MESSAGE = "QR tekrar okutuldu; atölye oturumu kapatıldı ve süre kaydedildi.";
 
@@ -1255,7 +1551,10 @@ function startMemberSession(user, startedAt = Date.now()) {
   closeActiveSessionsNow(user, actualStart).forEach((stale) => { void saveSession(stale); });
 
   const sessionId = memberSessionId(user.id);
-  let session = state.sessions.find((item) => item.id === sessionId);
+  state.deletedSessionIds.delete(sessionId);
+  state.pendingSessionDeletes.delete(sessionId);
+  let session = state.sessions.find((item) => item.id === sessionId)
+    || state.sessions.find((item) => canonicalUserId(item.userId) === user.id && isMemberSummary(item));
   if (!session) {
     session = {
       id: sessionId,
@@ -1281,13 +1580,13 @@ function startMemberSession(user, startedAt = Date.now()) {
     isInside: true,
     updatedAt: actualStart
   });
+  delete session.durationMs;
 
   state.activeSessionId = session.id;
   return session;
 }
 
-function closeActiveSessionsNow(user, endedAt = Date.now()) {
-  const sessions = user ? activeSessionsFor(user.id) : [];
+function closeSessionsNow(sessions, endedAt = Date.now()) {
   const closeTime = Number.isFinite(Number(endedAt)) ? Number(endedAt) : Date.now();
 
   sessions.forEach((session) => {
@@ -1313,6 +1612,10 @@ function closeActiveSessionsNow(user, endedAt = Date.now()) {
     state.outsideLocationSamples = 0;
   }
   return sessions.filter((session) => Boolean(session.endedAt));
+}
+
+function closeActiveSessionsNow(user, endedAt = Date.now()) {
+  return closeSessionsNow(user ? activeSessionsFor(user.id) : [], endedAt);
 }
 
 async function syncClosedSessions(closedSessions, reason) {
@@ -1390,21 +1693,19 @@ function signOut() {
 }
 
 function renderActive() {
-  const active = uniqueUsers()
+  const entries = uniqueUsers()
     .filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter)
-    .map((user) => activeSessionFor(user.id))
-    .filter(Boolean)
-    .sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
-  $("activeCount").textContent = String(active.length);
-  $("activeCountLabel").textContent = `${active.length} KİŞİ`;
-  if (!active.length) {
+    .map((user) => ({ user, session: activeSessionFor(user.id) }))
+    .filter((entry) => entry.session)
+    .sort((a, b) => sessionStartOrZero(a.session) - sessionStartOrZero(b.session));
+  $("activeCount").textContent = String(entries.length);
+  $("activeCountLabel").textContent = `${entries.length} KİŞİ`;
+  if (!entries.length) {
     const message = state.departmentFilter === "Tümü" ? "Şimdilik atölyede kimse yok" : `${state.departmentFilter} biriminden şu an atölyede kimse yok`;
     $("activeList").innerHTML = `<div class="empty-state"><span class="empty-icon">⌁</span><strong>${esc(message)}</strong><p>İlk giriş yapan sen olabilirsin.</p></div>`;
     return;
   }
-  $("activeList").innerHTML = active.map((session) => {
-    const user = state.users.find((person) => person.id === session.userId);
-    if (!user) return "";
+  $("activeList").innerHTML = entries.map(({ user, session }) => {
     return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
   }).join("");
 }
@@ -1587,6 +1888,8 @@ async function resetManagedUserTime(userId) {
   if (!user) { toast("Üye kaydı bulunamadı; liste yenilendi.", true); render(); return; }
   if (!window.confirm(`${user.name} adlı üyenin tüm çalışma süresini sıfırlamak istiyor musun?`)) return;
   const related = state.sessions.filter((s) => s.userId === userId);
+  state.deletedSessionIds.delete(memberSessionId(userId));
+  state.pendingSessionDeletes.delete(memberSessionId(userId));
   state.sessions = state.sessions.filter((s) => s.userId !== userId);
   const summary = {
     id: memberSessionId(userId),
@@ -1867,11 +2170,16 @@ function boot() {
     void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error));
   };
   state.locationMonitorHandle = setInterval(safeLocationCheck, LOCATION_CHECK_INTERVAL_MS);
+  state.heartbeatHandle = setInterval(() => {
+    void sendHeartbeat().catch((error) => console.warn("Oturum nabzı gönderilemedi:", error));
+    void flushDirtySessions().catch((error) => console.warn("Bekleyen oturumlar eşitlenemedi:", error));
+  }, HEARTBEAT_INTERVAL_MS);
   document.addEventListener("visibilitychange", () => {
     try {
       if (document.visibilityState === "visible") {
         safeLocationCheck();
-        void tryAutoStartSessionOnVisit();
+        void tryAutoStartSessionOnVisit({ force: true });
+        void sendHeartbeat().catch(() => {});
       }
     } catch (error) {
       console.error("Görünürlük konum kontrolü başlatılamadı:", error);
@@ -1880,7 +2188,7 @@ function boot() {
   window.addEventListener("focus", () => {
     try {
       safeLocationCheck();
-      void tryAutoStartSessionOnVisit();
+      void tryAutoStartSessionOnVisit({ force: true });
     } catch (error) {
       console.error("Odak konum kontrolü başlatılamadı:", error);
     }
