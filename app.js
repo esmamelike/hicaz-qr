@@ -160,10 +160,14 @@ function canonicalizeProfiles(profiles = state.users) {
 const asDate = (value) => {
   try {
     if (value == null || value === "") return new Date(NaN);
-    if (value instanceof Date) return value;
-    if (typeof value?.toDate === "function") return value.toDate();
-    if (typeof value === "object" && typeof value.seconds === "number") {
-      return new Date(value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1e6));
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? new Date(value.getTime()) : new Date(NaN);
+    if (typeof value?.toDate === "function") {
+      const converted = value.toDate();
+      return converted instanceof Date && Number.isFinite(converted.getTime()) ? converted : new Date(NaN);
+    }
+    if (typeof value === "object" && typeof value.seconds === "number" && Number.isFinite(value.seconds)) {
+      const ms = value.seconds * 1000 + Math.floor((Number(value.nanoseconds) || 0) / 1e6);
+      return Number.isFinite(ms) ? new Date(ms) : new Date(NaN);
     }
     const parsed = new Date(value);
     return Number.isFinite(parsed.getTime()) ? parsed : new Date(NaN);
@@ -173,15 +177,19 @@ const asDate = (value) => {
 };
 const safeDateOrNull = (value) => {
   const date = asDate(value);
-  return Number.isFinite(date.getTime()) ? date : null;
+  return date instanceof Date && Number.isFinite(date.getTime()) ? new Date(date.getTime()) : null;
+};
+const toValidDate = (value) => {
+  const date = safeDateOrNull(value);
+  return date && Number.isFinite(date.getTime()) ? date : null;
 };
 const sessionStartMs = (session) => {
-  const date = asDate(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
-  return date instanceof Date ? date.getTime() : NaN;
+  const date = safeDateOrNull(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
+  return date ? date.getTime() : NaN;
 };
 const formatTime = (value) => {
-  const date = asDate(value);
-  return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--";
+  const date = safeDateOrNull(value);
+  return date ? new Intl.DateTimeFormat("tr-TR", { hour: "2-digit", minute: "2-digit" }).format(date) : "--:--";
 };
 const durationMs = (session, now = Date.now()) => {
   const start = sessionStartMs(session);
@@ -189,15 +197,16 @@ const durationMs = (session, now = Date.now()) => {
     const saved = Math.max(0, Number(session.totalMs) || 0);
     return session?.endedAt || !Number.isFinite(start) ? saved : saved + Math.max(0, now - start);
   }
-  const end = session?.endedAt ? asDate(session.endedAt).getTime() : now;
+  const endDate = session?.endedAt ? safeDateOrNull(session.endedAt) : null;
+  const end = endDate ? endDate.getTime() : now;
   return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
 };
 const totalMs = (userId, now = Date.now()) => state.sessions
   .filter((session) => session.userId === userId)
   .reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => {
-  const date = value instanceof Date ? value : asDate(value);
-  if (!Number.isFinite(date.getTime())) return "";
+  const date = safeDateOrNull(value);
+  if (!date) return "";
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 };
 const dayStartMs = (now = Date.now()) => {
@@ -224,7 +233,8 @@ const clockDuration = (ms) => {
 
 function sessionFingerprint(session) {
   const start = sessionStartMs(session);
-  const end = session.endedAt ? asDate(session.endedAt).getTime() : "active";
+  const endDate = session.endedAt ? safeDateOrNull(session.endedAt) : null;
+  const end = endDate ? endDate.getTime() : "active";
   const summary = isMemberSummary(session);
   return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? JSON.stringify(session.dailyTotals || {}) : ""}`;
 }
@@ -283,7 +293,8 @@ function readLocal() {
     state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null;
     const savedActive = saved.activeSession && typeof saved.activeSession === "object" ? saved.activeSession : null;
     const savedActiveUserId = savedActive?.userId || (saved.isInside ? state.currentUserId || state.deviceOwnerId : null);
-    const savedActiveStart = asDate(saved.sessionStartTime ?? savedActive?.sessionStartTime ?? savedActive?.startedAt ?? savedActive?.startTime).getTime();
+    const savedActiveDate = toValidDate(saved.sessionStartTime ?? savedActive?.sessionStartTime ?? savedActive?.startedAt ?? savedActive?.startTime);
+    const savedActiveStart = savedActiveDate ? savedActiveDate.getTime() : NaN;
     if ((saved.isInside || savedActive?.isInside || savedActive?.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
       !state.sessions.some((session) => session.userId === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
       state.sessions.push({
@@ -293,7 +304,7 @@ function readLocal() {
         startedAt: savedActiveStart,
         startTime: savedActiveStart,
         sessionStartTime: savedActiveStart,
-        sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(new Date(savedActiveStart)),
+        sessionDate: saved.sessionDate || savedActive.sessionDate || localDateKey(savedActiveDate),
         recordType: "member-summary",
         totalMs: Math.max(0, Number(savedActive.totalMs) || 0),
         dailyTotals: savedActive.dailyTotals || {},
@@ -426,8 +437,8 @@ function mergeRemoteUsers(remoteUsers) {
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
   if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  const parsed = asDate(value).getTime();
-  return Number.isFinite(parsed) ? parsed : 0;
+  const parsed = safeDateOrNull(value);
+  return parsed ? parsed.getTime() : 0;
 }
 
 function mergeRemoteSessions(remoteSessions) {
@@ -665,27 +676,28 @@ function saveSession(session) {
     saveLocal();
     return Promise.resolve(false);
   }
-  const { doc, setDoc, deleteField } = state.firestore;
+  const { doc, setDoc, deleteField, Timestamp } = state.firestore;
   const rawUpdatedAt = Number(session.updatedAt);
   const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
   session.updatedAt = updatedAt;
 
-  const startDate = safeDateOrNull(session.startedAt ?? session.startTime ?? session.sessionStartTime) || new Date(updatedAt);
+  const startDate = toValidDate(session.startedAt ?? session.startTime ?? session.sessionStartTime) || new Date(updatedAt);
   const startMs = startDate.getTime();
-  const endDate = session.endedAt ? safeDateOrNull(session.endedAt) : null;
+  const endDate = session.endedAt ? toValidDate(session.endedAt) : null;
   const isClosed = Boolean(endDate);
+  const toFsTimestamp = (date) => (typeof Timestamp?.fromDate === "function" ? Timestamp.fromDate(date) : date);
 
   const data = {
     userId: session.userId,
-    startedAt: startDate,
-    startTime: startDate,
+    startedAt: toFsTimestamp(startDate),
+    startTime: toFsTimestamp(startDate),
     updatedAt,
     activeSession: !isClosed,
     isInside: !isClosed,
     sessionStartTime: isClosed ? null : startMs
   };
   if (isClosed) {
-    data.endedAt = endDate;
+    data.endedAt = toFsTimestamp(endDate);
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
   } else {
     data.endedAt = deleteField();
@@ -694,7 +706,14 @@ function saveSession(session) {
   if (isMemberSummary(session)) {
     data.recordType = "member-summary";
     data.totalMs = Math.max(0, Number(session.totalMs) || 0);
-    data.dailyTotals = session.dailyTotals && typeof session.dailyTotals === "object" ? session.dailyTotals : {};
+    const cleanDailyTotals = {};
+    if (session.dailyTotals && typeof session.dailyTotals === "object") {
+      for (const [dayKey, dayMs] of Object.entries(session.dailyTotals)) {
+        const numeric = Number(dayMs);
+        if (dayKey && Number.isFinite(numeric) && numeric >= 0) cleanDailyTotals[dayKey] = numeric;
+      }
+    }
+    data.dailyTotals = cleanDailyTotals;
   }
   return enqueueWrite(() =>
     setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })
