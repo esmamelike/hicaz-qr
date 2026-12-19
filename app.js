@@ -891,7 +891,7 @@ async function tryAutoStartSessionOnVisit() {
 
   state.autoStartBusy = true;
   try {
-    const allowed = await checkLocation({ silent: true });
+    const allowed = await checkLocation({ silent: false });
     if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
@@ -1140,7 +1140,7 @@ async function checkLocation({ silent = false } = {}) {
     // Bilgisayar/IP konumlarında accuracy çok yüksek (örn. 1000-50000m) gelebilir.
     // Gerçek GPS/Wi-Fi sapması için toleransı makul tutalım.
     const isRoughNetworkLocation = accuracy > 1500;
-    const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 5000) : Math.min(accuracy, 200);
+    const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 8000) : Math.min(accuracy, 350);
     const effectiveDistance = Math.max(0, distance - tolerance);
 
     if (!Number.isFinite(distance) || effectiveDistance > MAX_MESAFE_METRE) {
@@ -1175,9 +1175,9 @@ async function getDevicePosition() {
 
   const samples = [];
   const attempts = [
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
-    { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
-    { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+    { enableHighAccuracy: true, timeout: 7000, maximumAge: 0 },
+    { enableHighAccuracy: true, timeout: 7000, maximumAge: 30000 },
+    { enableHighAccuracy: false, timeout: 5000, maximumAge: 120000 }
   ];
 
   let lastError = null;
