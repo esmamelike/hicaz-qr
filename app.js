@@ -84,6 +84,7 @@ const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
 const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
+const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -444,7 +445,6 @@ function mergeRemoteSessions(remoteSessions) {
     const localVersion = sessionUpdatedAtMs(local);
     const remoteVersion = sessionUpdatedAtMs(remote);
 
-    // Uzak sürüm açıkça daha yeniyse yerel eski toplamı üzerine yazma.
     if (remoteVersion > localVersion) {
       return { ...local, ...remote };
     }
@@ -1122,7 +1122,7 @@ function getDevicePosition() {
       navigator.geolocation.getCurrentPosition(
         resolve,
         (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
-        { enableHighAccuracy: true, timeout: 12000, maximumAge: 10000 }
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
       );
     } catch (error) {
       reject(error);
@@ -1440,6 +1440,10 @@ function renderActive() {
 }
 
 function renderRanking(now) {
+  if (!canViewRanking()) {
+    if ($("rankingList")) $("rankingList").innerHTML = "";
+    return;
+  }
   const filteredUsers = uniqueUsers().filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter);
   const totals = filteredUsers
     .map((user) => ({ user, total: totalMs(user.id, now) }))
@@ -1454,6 +1458,10 @@ function renderRanking(now) {
 }
 
 function renderDepartmentRanking(now) {
+  if (!canViewRanking()) {
+    if ($("departmentRankingList")) $("departmentRankingList").innerHTML = "";
+    return;
+  }
   const medals = ["🥇", "🥈", "🥉"];
   const rows = DEPARTMENTS.map((department) => {
     const members = uniqueUsers().filter((user) => user.department === department);
@@ -1586,11 +1594,42 @@ function renderManagerPanel(now = Date.now()) {
     const closeButton = active
       ? `<button class="manager-action manager-close-action" type="button" data-manager-action="close" data-user-id="${esc(user.id)}">Oturumu Sonlandır</button>`
       : '<span class="manager-inactive-label">Açık oturum yok</span>';
+    const resetButton = `<button class="manager-action manager-close-action" type="button" data-manager-action="reset-time" data-user-id="${esc(user.id)}">Süreyi Sıfırla</button>`;
     const deleteButton = isFounder
       ? '<button class="manager-action manager-delete-action" type="button" disabled title="Kurucu hesabı silinemez">Kurucu hesabı korunuyor</button>'
       : `<button class="manager-action manager-delete-action" type="button" data-manager-action="delete" data-user-id="${esc(user.id)}">Kaydı Sil</button>`;
-    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(displayName))}</span><div><strong>${esc(displayName)}</strong><span>${esc(user.department || "Birim belirtilmemiş")} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))} · ${esc(clockDuration(sessionClockMs(active, now)))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${deleteButton}</div></article>`;
+    return `<article class="manager-user-row"><div class="manager-user-identity"><span class="manager-avatar">${esc(initials(displayName))}</span><div><strong>${esc(displayName)}</strong><span>${esc(user.department || "Birim belirtilmemiş")} · Toplam ${esc(prettyDuration(totalMs(user.id, now)))}</span><small>${active ? `Atölyeye giriş: ${esc(formatTime(active.startedAt))} · ${esc(clockDuration(sessionClockMs(active, now)))}` : "Şu anda aktif oturum yok"}</small></div></div><div class="manager-user-actions">${closeButton}${resetButton}${deleteButton}</div></article>`;
   }).join("");
+}
+
+async function resetManagedUserTime(userId) {
+  if (!canManageWorkshopLocation()) { toast("Bu işlem yalnızca kurucu tarafından yapılabilir.", true); return; }
+  const user = state.managerUsers?.find((item) => item.id === userId) || state.users.find((item) => item.id === userId);
+  if (!user) { toast("Üye kaydı bulunamadı; liste yenilendi.", true); render(); return; }
+  if (!window.confirm(`${user.name} adlı üyenin tüm çalışma süresini sıfırlamak istiyor musun?`)) return;
+  const related = state.sessions.filter((s) => s.userId === userId);
+  state.sessions = state.sessions.filter((s) => s.userId !== userId);
+  const summary = {
+    id: memberSessionId(userId),
+    userId,
+    recordType: "member-summary",
+    totalMs: 0,
+    dailyTotals: {},
+    startedAt: Date.now(),
+    endedAt: Date.now(),
+    activeSession: false,
+    isInside: false,
+    updatedAt: Date.now()
+  };
+  state.sessions.unshift(summary);
+  saveLocal();
+  if (state.firebaseReady) {
+    const { doc, deleteDoc } = state.firestore;
+    await Promise.all(related.filter((s) => s.id !== summary.id).map((s) => deleteDoc(doc(dbCollection("sessions"), s.id)).catch(() => {})));
+    await saveSession(summary);
+  }
+  render();
+  toast(`${user.name} adlı üyenin süresi sıfırlandı.`);
 }
 
 async function deleteManagedUser(userId) {
@@ -1722,6 +1761,15 @@ function render() {
   $("setLocationButton").disabled = !canManageWorkshopLocation(user);
   $("setLocationButton").textContent = state.location ? "Atölye Konumunu Güncelle" : "Şu Anki Konumumu Atölye Olarak Ayarla";
   $("accountSignOut").hidden = !user;
+
+  const allowRanking = canViewRanking(user);
+  const rankingTab = document.querySelector('[data-tab="rankingPanel"], [data-panel="rankingPanel"], #rankingTab');
+  if (rankingTab) rankingTab.hidden = !allowRanking;
+  if ($("rankingPanel")) {
+    const activeTab = document.querySelector(".tab.active")?.dataset.tab || "activePanel";
+    $("rankingPanel").hidden = !allowRanking || activeTab !== "rankingPanel";
+  }
+
   renderDepartmentSummary(now);
   renderActive();
   renderDepartmentRanking(now);
@@ -1735,13 +1783,14 @@ function setTheme(theme) {
   localStorage.setItem("hicazTheme", theme);
 }
 function setTab(panelId) {
+  if (panelId === "rankingPanel" && !canViewRanking()) panelId = "activePanel";
   for (const button of document.querySelectorAll(".tab")) {
     const selected = button.dataset.tab === panelId;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-selected", String(selected));
   }
   $("activePanel").hidden = panelId !== "activePanel";
-  $("rankingPanel").hidden = panelId !== "rankingPanel";
+  $("rankingPanel").hidden = !canViewRanking() || panelId !== "rankingPanel";
 }
 function setRankingView(view) {
   const people = view === "people";
@@ -1812,7 +1861,11 @@ function boot() {
     if (!button || button.disabled) return;
     const { managerAction, userId } = button.dataset;
     button.disabled = true;
-    const action = managerAction === "refresh" ? refreshManagerUsers(true) : managerAction === "delete" ? deleteManagedUser(userId) : managerAction === "close" ? terminateManagedSessions(userId) : Promise.resolve();
+    const action = managerAction === "refresh" ? refreshManagerUsers(true)
+      : managerAction === "reset-time" ? resetManagedUserTime(userId)
+      : managerAction === "delete" ? deleteManagedUser(userId)
+      : managerAction === "close" ? terminateManagedSessions(userId)
+      : Promise.resolve();
     action.finally(() => { if (button.isConnected) button.disabled = false; });
   });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
@@ -1824,7 +1877,10 @@ function boot() {
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
   render();
   state.timerHandle = setInterval(render, 1000);
-  const safeLocationCheck = () => { void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error)); };
+  const safeLocationCheck = () => {
+    if (state.locationCheckBusy) return;
+    void checkActiveWorkshopLocation().catch((error) => console.error("Konum kontrolü tamamlanamadı:", error));
+  };
   state.locationMonitorHandle = setInterval(safeLocationCheck, LOCATION_CHECK_INTERVAL_MS);
   document.addEventListener("visibilitychange", () => {
     try {
