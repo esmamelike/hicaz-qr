@@ -860,7 +860,7 @@ async function afterAuthenticatedSessionStart(user) {
     return;
   }
   if (!activeSessionFor(user.id) && state.locationReady && state.location) {
-    const allowed = await checkLocation({ silent: true });
+    const allowed = await checkLocation({ silent: false });
     if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
@@ -983,21 +983,13 @@ async function handleAuth(event) {
         $("fullName").value = duplicate.name;
         return;
       }
-      if (state.deviceOwnerId) {
-        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç.";
-        return;
-      }
-      const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
+      const remoteNameMatches = await findRemoteUsersByName(nameKey);
       if (remoteNameMatches.length) {
         const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
         if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
         errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile.";
         switchMode("login");
         $("fullName").value = remoteNameMatch.name;
-        return;
-      }
-      if (remoteDeviceMatch) {
-        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap.";
         return;
       }
       const user = {
@@ -1059,7 +1051,7 @@ async function handleAuth(event) {
       if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
       state.rememberMe = $("rememberMe").checked;
       state.currentUserId = user.id;
-      if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
+      state.deviceOwnerId = user.id;
       closeLeftoverSessionOnLogin(user);
       state.activeSessionId = activeSessionFor(user.id)?.id || null;
       saveLocal();
@@ -1108,7 +1100,7 @@ function setWorkshopLocation() {
     button.textContent = "Şu Anki Konumumu Atölye Olarak Ayarla";
     const message = error.code === error.PERMISSION_DENIED ? "Konum izni verilmedi. Tarayıcı ayarlarından konum iznini aç." : "GPS konumu alınamadı. HTTPS bağlantısı ve cihaz konumunu kontrol et.";
     toast(message, true);
-  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 });
 }
 
 async function checkLocation({ silent = false } = {}) {
