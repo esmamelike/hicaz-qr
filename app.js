@@ -1,9 +1,4 @@
 ﻿// ── Firebase kurulumu ─────────────────────────────────────────────────────
-// Firebase Console > Proje ayarları > Uygulamalar > Web uygulaması bölümünden
-// firebaseConfig nesnesini kopyalayıp aşağıdaki alanlara yapıştırın.
-// Firestore Database'i etkinleştirin ve Firebase Authentication içinde Anonymous
-// sign-in yöntemini açın. Canlı kullanım öncesi Firestore Security Rules yazın;
-// istemci uygulaması tek başına veritabanı erişimini güvenli hale getiremez.
 const firebaseConfig = {
   apiKey: "AIzaSyDr4KeH6vbqy4GXzdk7TxfMI481SWi5BPg",
   authDomain: "hicaz-atolye.firebaseapp.com",
@@ -14,7 +9,6 @@ const firebaseConfig = {
   measurementId: "G-3S0TL3WZSM"
 };
 
-// Konum kontrolü etkin; atölye koordinatını sayfadaki konum düğmesiyle ayarlayın.
 const MAX_MESAFE_METRE = 100;
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
@@ -83,13 +77,12 @@ const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3
 const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
+const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
+const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
+const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
-const FOUNDER_DOC_ID = stableUserDocumentId("esma melike dolmus");
-const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && (normalizedProfileName(user) === "esma melike dolmus" || FOUNDER_PROFILE_IDS.includes(user.id) || user.id === FOUNDER_DOC_ID));
-const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
-const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
 const displayProfileName = (user) => {
   const name = cleanDisplayName(user?.name);
@@ -297,8 +290,6 @@ function readLocal() {
         isInside: true
       });
     }
-    const owner = state.users.find((user) => user.id === state.deviceOwnerId);
-    if (owner && !owner.deviceId) owner.deviceId = state.deviceId;
     canonicalizeProfiles();
     state.sessions = deduplicateSessions(state.sessions);
     saveLocal();
@@ -455,19 +446,9 @@ function mergeRemoteSessions(remoteSessions) {
     const localVersion = sessionUpdatedAtMs(local);
     const remoteVersion = sessionUpdatedAtMs(remote);
 
-    if (remoteVersion > localVersion) {
-      return { ...local, ...remote };
-    }
-
-    if (localVersion > remoteVersion) {
-      sessionsToSync.push(local);
-      return local;
-    }
-
-    if (local.endedAt && !remote.endedAt) {
-      sessionsToSync.push(local);
-      return local;
-    }
+    if (remoteVersion > localVersion) return { ...local, ...remote };
+    if (localVersion > remoteVersion) { sessionsToSync.push(local); return local; }
+    if (local.endedAt && !remote.endedAt) { sessionsToSync.push(local); return local; }
 
     if (isMemberSummary(local) && isMemberSummary(remote)) {
       const localTotal = Math.max(0, Number(local.totalMs) || 0);
@@ -476,26 +457,13 @@ function mergeRemoteSessions(remoteSessions) {
       for (const [day, value] of Object.entries(local.dailyTotals || {})) {
         mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
       }
-
       if (localTotal > remoteTotal) {
-        const winner = {
-          ...remote,
-          ...local,
-          totalMs: localTotal,
-          dailyTotals: mergedDailyTotals
-        };
+        const winner = { ...remote, ...local, totalMs: localTotal, dailyTotals: mergedDailyTotals };
         sessionsToSync.push(winner);
         return winner;
       }
-
-      return {
-        ...local,
-        ...remote,
-        totalMs: remoteTotal,
-        dailyTotals: mergedDailyTotals
-      };
+      return { ...local, ...remote, totalMs: remoteTotal, dailyTotals: mergedDailyTotals };
     }
-
     return { ...local, ...remote };
   });
 
@@ -508,10 +476,7 @@ function mergeRemoteSessions(remoteSessions) {
 
   sessionsToSync.push(...localOnly);
   state.knownRemoteSessionIds = new Set([...state.knownRemoteSessionIds, ...remoteIds]);
-
-  state.sessions = deduplicateSessions([...merged, ...localOnly])
-    .sort((a, b) => sessionStartMs(b) - sessionStartMs(a));
-
+  state.sessions = deduplicateSessions([...merged, ...localOnly]).sort((a, b) => sessionStartMs(b) - sessionStartMs(a));
   saveLocal();
 
   const uniqueWrites = new Map(sessionsToSync.map((session) => [session.id, session]));
@@ -688,11 +653,9 @@ function saveSession(session) {
     saveLocal();
     return Promise.resolve(false);
   }
-
   const { doc, setDoc, deleteField } = state.firestore;
   const updatedAt = Number(session.updatedAt) || Date.now();
   session.updatedAt = updatedAt;
-
   const data = {
     userId: session.userId,
     startedAt: asDate(session.startedAt),
@@ -702,7 +665,6 @@ function saveSession(session) {
     isInside: !session.endedAt,
     sessionStartTime: session.endedAt ? null : sessionStartMs(session)
   };
-
   if (session.endedAt) {
     data.endedAt = asDate(session.endedAt);
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
@@ -710,19 +672,14 @@ function saveSession(session) {
     data.endedAt = deleteField();
     data.durationMs = deleteField();
   }
-
   if (isMemberSummary(session)) {
     data.recordType = "member-summary";
     data.totalMs = Math.max(0, Number(session.totalMs) || 0);
     data.dailyTotals = session.dailyTotals || {};
   }
-
   return enqueueWrite(() =>
     setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })
-      .then(() => {
-        setSync("", "Firestore'a bağlı");
-        return true;
-      })
+      .then(() => { setSync("", "Firestore'a bağlı"); return true; })
       .catch((error) => {
         console.warn("Oturum cihazda kayıtlı; Firestore eşitlemesi yapılamadı.", error);
         setSync("offline", "Cihazda kayıtlı");
@@ -809,13 +766,6 @@ function openAuth(mode = "register", canClose = false) {
   setTimeout(() => $(mode === "register" ? "fullName" : "pin").focus(), 50);
 }
 function closeAuth() { if (currentUser()) $("authModal").hidden = true; }
-async function findRemoteDuplicate(field, value) {
-  if (!state.firebaseReady || !value) return null;
-  const { collection, query, where, getDocs } = state.firestore;
-  const result = await getDocs(query(collection(state.db, "teams", TEAM_ID, "users"), where(field, "==", value)));
-  const item = result.docs[0];
-  return item ? { id: item.id, ...item.data() } : null;
-}
 async function findRemoteUsersByName(nameKey) {
   if (!state.firebaseReady || !nameKey) return [];
   const { collection, getDocs } = state.firestore;
@@ -861,7 +811,7 @@ async function afterAuthenticatedSessionStart(user) {
     return;
   }
   if (!activeSessionFor(user.id) && state.locationReady && state.location) {
-    const allowed = await checkLocation({ silent: true });
+    const allowed = await checkLocation({ silent: false });
     if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
@@ -906,7 +856,7 @@ function useExistingUser(user) {
   state.currentUserId = user.id;
   state.rememberMe = true;
   $("rememberMe").checked = true;
-  state.deviceOwnerId = state.deviceOwnerId || user.id;
+  state.deviceOwnerId = user.id;
   closeLeftoverSessionOnLogin(user);
   state.activeSessionId = activeSessionFor(user.id)?.id || null;
   saveLocal();
@@ -984,21 +934,13 @@ async function handleAuth(event) {
         $("fullName").value = duplicate.name;
         return;
       }
-      if (state.deviceOwnerId) {
-        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç.";
-        return;
-      }
-      const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
+      const remoteNameMatches = await findRemoteUsersByName(nameKey);
       if (remoteNameMatches.length) {
         const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
         if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
         errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile.";
         switchMode("login");
         $("fullName").value = remoteNameMatch.name;
-        return;
-      }
-      if (remoteDeviceMatch) {
-        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap.";
         return;
       }
       const user = {
@@ -1060,7 +1002,7 @@ async function handleAuth(event) {
       if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
       state.rememberMe = $("rememberMe").checked;
       state.currentUserId = user.id;
-      if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
+      state.deviceOwnerId = user.id;
       closeLeftoverSessionOnLogin(user);
       state.activeSessionId = activeSessionFor(user.id)?.id || null;
       saveLocal();
@@ -1157,7 +1099,7 @@ function getDevicePosition() {
       navigator.geolocation.getCurrentPosition(
         resolve,
         (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
       );
     } catch (error) {
       reject(error);
@@ -1313,16 +1255,13 @@ function closeActiveSessionsNow(user, endedAt = Date.now()) {
   sessions.forEach((session) => {
     const startedAt = sessionStartMs(session);
     if (!Number.isFinite(startedAt) || session.endedAt) return;
-
     const finalEndedAt = Math.max(closeTime, startedAt);
     const elapsedMs = Math.max(0, finalEndedAt - startedAt);
-
     if (isMemberSummary(session)) {
       session.totalMs = Math.max(0, Number(session.totalMs) || 0) + elapsedMs;
       session.dailyTotals = { ...(session.dailyTotals || {}) };
       addElapsedByLocalDay(session.dailyTotals, startedAt, finalEndedAt);
     }
-
     session.durationMs = elapsedMs;
     session.endedAt = finalEndedAt;
     session.sessionStartTime = null;
@@ -1506,19 +1445,13 @@ async function cleanupNurayRecordsOnStartup() {
       return name === "nuray" && !protectedNames.has(name);
     });
     if (!targets.length) return;
-
     const targetIds = new Set(targets.map((item) => item.id));
     const relatedSessions = remoteSessions.docs.filter((item) => {
       const session = item.data();
       return targetIds.has(session.userId) || targetIds.has(session.profileId);
     });
-    for (const session of relatedSessions) {
-      await deleteDoc(doc(state.db, "teams", TEAM_ID, "sessions", session.id));
-    }
-    for (const target of targets) {
-      await deleteDoc(doc(usersRef, target.id));
-    }
-
+    for (const session of relatedSessions) await deleteDoc(doc(state.db, "teams", TEAM_ID, "sessions", session.id));
+    for (const target of targets) await deleteDoc(doc(usersRef, target.id));
     state.users = state.users.filter((user) => !targetIds.has(user.id));
     if (Array.isArray(state.managerUsers)) state.managerUsers = state.managerUsers.filter((user) => !targetIds.has(user.id));
     state.sessions = state.sessions.filter((session) => !targetIds.has(session.userId) && !targetIds.has(session.profileId));
@@ -1559,9 +1492,7 @@ function renderManagerPanel(now = Date.now()) {
     list.innerHTML = `<div class="manager-empty">${esc(state.managerRefreshError)} <button class="manager-action manager-close-action" type="button" data-manager-action="refresh">Yenile</button></div>`;
     return;
   }
-  if (now - state.managerLastRefresh >= 15000 && state.firebaseReady) {
-    void refreshManagerUsers();
-  }
+  if (now - state.managerLastRefresh >= 15000 && state.firebaseReady) void refreshManagerUsers();
   const combinedSource = [...(state.managerUsers || []), ...(state.users || [])];
   const members = uniqueUsers(combinedSource).sort((a, b) => String(a.name || a.nameKey || "").localeCompare(String(b.name || b.nameKey || ""), "tr-TR"));
   if (!members.length) {
@@ -1836,7 +1767,6 @@ function captureWorkshopQrRequest() {
       return true;
     }
     if (marker === "pending") return true;
-
     const referrer = document.referrer ? new URL(document.referrer) : null;
     if (!referrer || referrer.origin === window.location.origin) return false;
     if (navigationType === "reload" || (navigationType === "back_forward" && marker === "done")) return false;
