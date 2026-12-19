@@ -501,8 +501,7 @@ function mergeRemoteSessions(remoteSessions) {
   const localOnly = state.sessions.filter((session) =>
     !remoteIds.has(session.id) &&
     !state.deletedSessionIds.has(session.id) &&
-    !state.pendingSessionDeletes.has(session.id) &&
-    state.users.some((user) => user.id === canonicalUserId(session.userId))
+    !state.pendingSessionDeletes.has(session.id)
   );
 
   sessionsToSync.push(...localOnly);
@@ -587,7 +586,9 @@ async function connectFirebase() {
     });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
       try {
-        mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+        const docs = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
+        // Aktif oturumlarda userId henüz state.users içinde yoksa gecikmeden render et
+        mergeRemoteSessions(docs);
         state.sessionsSnapshotReady = true;
         state.firebaseConnecting = false;
         refreshAfterRemoteSnapshot();
@@ -1128,8 +1129,6 @@ async function checkLocation({ silent = false } = {}) {
 
     const accuracy = Number(position?.coords?.accuracy) || 0;
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
-    // Bilgisayar/IP konumlarında accuracy çok yüksek (örn. 1000-50000m) gelebilir.
-    // Gerçek GPS/Wi-Fi sapması için toleransı makul tutalım.
     const isRoughNetworkLocation = accuracy > 1500;
     const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 5000) : Math.min(accuracy, 200);
     const effectiveDistance = Math.max(0, distance - tolerance);
@@ -1178,7 +1177,6 @@ async function getDevicePosition() {
       if (pos && Number.isFinite(Number(pos.coords?.latitude)) && Number.isFinite(Number(pos.coords?.longitude))) {
         samples.push(pos);
         const acc = Number(pos.coords?.accuracy) || Infinity;
-        // Eğer 35m altında çok net bir GPS kilidi geldiyse hemen kabul et
         if (acc <= 35 && opts.maximumAge === 0) {
           return pos;
         }
@@ -1451,11 +1449,19 @@ function signOut() {
 }
 
 function renderActive() {
-  const active = uniqueUsers()
-    .filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter)
-    .map((user) => activeSessionFor(user.id))
-    .filter(Boolean)
+  const seenUsers = new Set();
+  const active = state.sessions
+    .filter((session) => !session.endedAt && session.activeSession !== false && session.isInside !== false && Number.isFinite(sessionStartMs(session)))
+    .filter((session) => {
+      const uid = canonicalUserId(session.userId);
+      if (!uid || seenUsers.has(uid)) return false;
+      seenUsers.add(uid);
+      const user = state.users.find((person) => person.id === uid || person.id === session.userId);
+      if (state.departmentFilter === "Tümü") return true;
+      return user?.department === state.departmentFilter;
+    })
     .sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
+
   $("activeCount").textContent = String(active.length);
   $("activeCountLabel").textContent = `${active.length} KİŞİ`;
   if (!active.length) {
@@ -1464,9 +1470,11 @@ function renderActive() {
     return;
   }
   $("activeList").innerHTML = active.map((session) => {
-    const user = state.users.find((person) => person.id === session.userId);
-    if (!user) return "";
-    return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
+    const uid = canonicalUserId(session.userId);
+    const user = state.users.find((person) => person.id === uid || person.id === session.userId);
+    const displayName = user?.name || "Üye yükleniyor…";
+    const deptName = user?.department || "Birim";
+    return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(displayName))}</span><span><span class="member-name">${esc(displayName)}</span><span class="member-dept">${esc(deptName)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
   }).join("");
 }
 
