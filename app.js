@@ -15,7 +15,7 @@ const firebaseConfig = {
 };
 
 // Konum kontrolü etkin; atölye koordinatını sayfadaki konum düğmesiyle ayarlayın.
-const MAX_MESAFE_METRE = 100;
+const MAX_MESAFE_METRE = 300;
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
 const LOCATION_CHECK_INTERVAL_MS = 30000;
@@ -1100,7 +1100,7 @@ function setWorkshopLocation() {
     button.textContent = "Şu Anki Konumumu Atölye Olarak Ayarla";
     const message = error.code === error.PERMISSION_DENIED ? "Konum izni verilmedi. Tarayıcı ayarlarından konum iznini aç." : "GPS konumu alınamadı. HTTPS bağlantısı ve cihaz konumunu kontrol et.";
     toast(message, true);
-  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 });
+  }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
 }
 
 async function checkLocation({ silent = false } = {}) {
@@ -1126,9 +1126,21 @@ async function checkLocation({ silent = false } = {}) {
       throw new Error("Cihaz geçerli bir konum bilgisi döndürmedi.");
     }
 
+    const accuracy = Number(position?.coords?.accuracy) || 0;
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
-    if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
-      if (!silent) toast(`Atölye sınırının dışındasın (${Math.round(distance)} m). Giriş engellendi.`, true);
+    // Bilgisayar/IP konumlarında accuracy çok yüksek (örn. 1000-50000m) gelebilir.
+    // Gerçek GPS/Wi-Fi sapması için toleransı makul tutalım.
+    const isRoughNetworkLocation = accuracy > 1500;
+    const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 5000) : Math.min(accuracy, 200);
+    const effectiveDistance = Math.max(0, distance - tolerance);
+
+    if (!Number.isFinite(distance) || effectiveDistance > MAX_MESAFE_METRE) {
+      if (!silent) {
+        const hint = isRoughNetworkLocation
+          ? " (PC/Ağ konumu tahmini)"
+          : ` (GPS ±${Math.round(accuracy)} m)`;
+        toast(`Atölye sınırının dışındasın (~${Math.round(distance)} m${hint}).`, true);
+      }
       return false;
     }
 
@@ -1141,19 +1153,52 @@ async function checkLocation({ silent = false } = {}) {
   }
 }
 
-function getDevicePosition() {
+function readSinglePosition(options) {
   return new Promise((resolve, reject) => {
-    try {
-      if (!navigator.geolocation) { reject(new Error("Bu cihaz konum bilgisini desteklemiyor.")); return; }
-      navigator.geolocation.getCurrentPosition(
-        resolve,
-        (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-      );
-    } catch (error) {
-      reject(error);
-    }
+    navigator.geolocation.getCurrentPosition(resolve, reject, options);
   });
+}
+
+async function getDevicePosition() {
+  if (!navigator.geolocation) {
+    throw new Error("Bu cihaz konum bilgisini desteklemiyor.");
+  }
+
+  const samples = [];
+  const attempts = [
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 },
+    { enableHighAccuracy: true, timeout: 12000, maximumAge: 15000 },
+    { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
+  ];
+
+  let lastError = null;
+  for (const opts of attempts) {
+    try {
+      const pos = await readSinglePosition(opts);
+      if (pos && Number.isFinite(Number(pos.coords?.latitude)) && Number.isFinite(Number(pos.coords?.longitude))) {
+        samples.push(pos);
+        const acc = Number(pos.coords?.accuracy) || Infinity;
+        // Eğer 35m altında çok net bir GPS kilidi geldiyse hemen kabul et
+        if (acc <= 35 && opts.maximumAge === 0) {
+          return pos;
+        }
+      }
+    } catch (err) {
+      lastError = err;
+      if (err?.code === 1) break;
+    }
+  }
+
+  if (samples.length) {
+    samples.sort((a, b) => (Number(a.coords?.accuracy) || Infinity) - (Number(b.coords?.accuracy) || Infinity));
+    return samples[0];
+  }
+
+  throw new Error(
+    lastError?.code === 1
+      ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin."
+      : "GPS konumu alınamadı. Konum servisini kontrol et."
+  );
 }
 
 function workshopDistance(position) {
@@ -1366,9 +1411,11 @@ async function checkActiveWorkshopLocation() {
     const distance = workshopDistance(position);
     state.lastLocationCheckAt = Date.now();
 
-    if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
+    const accuracy = Number(position?.coords?.accuracy) || 0;
+    const effectiveDistance = Math.max(0, distance - Math.min(accuracy, 150));
+    if (!Number.isFinite(distance) || (effectiveDistance > MAX_MESAFE_METRE && distance > MAX_MESAFE_METRE + 150)) {
       state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-      if (state.outsideLocationSamples >= 2) {
+      if (state.outsideLocationSamples >= 3) {
         await closeSessionAfterLeavingWorkshop("Atölye sınırının dışında olduğun doğrulandı; oturum kapatıldı ve süre kaydedildi.");
       }
       return;
@@ -1756,7 +1803,7 @@ function render() {
   const todays = session ? sessionClockMs(session, now) : 0;
   $("todayTime").textContent = prettyDuration(todays);
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
-  $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı` : "Önce atölye GPS konumunu ayarla";
+  $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı (Aynı yer modu)` : "Önce atölye GPS konumunu ayarla";
   $("locationState").textContent = state.location ? `${MAX_MESAFE_METRE} M` : "GEREKLİ";
   $("setLocationButton").hidden = !canManageWorkshopLocation(user);
   $("setLocationButton").disabled = !canManageWorkshopLocation(user);
