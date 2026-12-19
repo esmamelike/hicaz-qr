@@ -1463,13 +1463,21 @@ function renderDepartmentRanking(now) {
 }
 
 function renderDepartmentSummary(now) {
+  const el = $("departmentSummary");
+  if (!el) return;
+  if (!canViewRanking()) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  el.hidden = false;
   const medals = ["🥇", "🥈", "🥉"];
   const rows = DEPARTMENTS.map((department) => {
     const members = uniqueUsers().filter((user) => user.department === department);
     const total = members.reduce((sum, user) => sum + totalMs(user.id, now), 0);
     return { department, members: members.length, total };
   }).sort((a, b) => b.total - a.total || a.department.localeCompare(b.department, "tr"));
-  $("departmentSummary").innerHTML = rows.map((row, index) => {
+  el.innerHTML = rows.map((row, index) => {
     const selected = state.departmentFilter === row.department;
     return `<button type="button" class="department-total${selected ? " selected" : ""}" data-department="${esc(row.department)}" aria-pressed="${selected}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; filtrele"><span class="department-total-rank"><span aria-hidden="true">${medals[index] || ""}</span><b>${index + 1}.</b></span><span class="department-total-name">${esc(row.department)}</span><strong>${prettyDuration(row.total)}</strong><small>${row.members} takım üyesi · filtrele</small></button>`;
   }).join("");
