@@ -77,13 +77,14 @@ const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3
 const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
-const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
-const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
-const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+const FOUNDER_DOC_ID = stableUserDocumentId("esma melike dolmus");
 const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
+const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && (normalizedProfileName(user) === "esma melike dolmus" || FOUNDER_PROFILE_IDS.includes(user.id) || user.id === FOUNDER_DOC_ID));
+const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
+const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const displayProfileName = (user) => {
   const name = cleanDisplayName(user?.name);
   if (!name) return "";
@@ -156,16 +157,27 @@ function canonicalizeProfiles(profiles = state.users) {
   return state.users;
 }
 
-const sessionStartMs = (session) => {
-  const date = asDate(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
-  return date instanceof Date ? date.getTime() : NaN;
-};
 const asDate = (value) => {
   try {
-    return value instanceof Date ? value : value?.toDate ? value.toDate() : new Date(value);
+    if (value == null || value === "") return new Date(NaN);
+    if (value instanceof Date) return value;
+    if (typeof value?.toDate === "function") return value.toDate();
+    if (typeof value === "object" && typeof value.seconds === "number") {
+      return new Date(value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1e6));
+    }
+    const parsed = new Date(value);
+    return Number.isFinite(parsed.getTime()) ? parsed : new Date(NaN);
   } catch {
     return new Date(NaN);
   }
+};
+const safeDateOrNull = (value) => {
+  const date = asDate(value);
+  return Number.isFinite(date.getTime()) ? date : null;
+};
+const sessionStartMs = (session) => {
+  const date = asDate(session?.startedAt ?? session?.startTime ?? session?.sessionStartTime);
+  return date instanceof Date ? date.getTime() : NaN;
 };
 const formatTime = (value) => {
   const date = asDate(value);
@@ -413,7 +425,7 @@ function mergeRemoteUsers(remoteUsers) {
 
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
-  if (typeof value === "number") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
   const parsed = asDate(value).getTime();
   return Number.isFinite(parsed) ? parsed : 0;
 }
@@ -654,19 +666,26 @@ function saveSession(session) {
     return Promise.resolve(false);
   }
   const { doc, setDoc, deleteField } = state.firestore;
-  const updatedAt = Number(session.updatedAt) || Date.now();
+  const rawUpdatedAt = Number(session.updatedAt);
+  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
   session.updatedAt = updatedAt;
+
+  const startDate = safeDateOrNull(session.startedAt ?? session.startTime ?? session.sessionStartTime) || new Date(updatedAt);
+  const startMs = startDate.getTime();
+  const endDate = session.endedAt ? safeDateOrNull(session.endedAt) : null;
+  const isClosed = Boolean(endDate);
+
   const data = {
     userId: session.userId,
-    startedAt: asDate(session.startedAt),
-    startTime: asDate(session.startedAt),
+    startedAt: startDate,
+    startTime: startDate,
     updatedAt,
-    activeSession: !session.endedAt,
-    isInside: !session.endedAt,
-    sessionStartTime: session.endedAt ? null : sessionStartMs(session)
+    activeSession: !isClosed,
+    isInside: !isClosed,
+    sessionStartTime: isClosed ? null : startMs
   };
-  if (session.endedAt) {
-    data.endedAt = asDate(session.endedAt);
+  if (isClosed) {
+    data.endedAt = endDate;
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
   } else {
     data.endedAt = deleteField();
@@ -675,7 +694,7 @@ function saveSession(session) {
   if (isMemberSummary(session)) {
     data.recordType = "member-summary";
     data.totalMs = Math.max(0, Number(session.totalMs) || 0);
-    data.dailyTotals = session.dailyTotals || {};
+    data.dailyTotals = session.dailyTotals && typeof session.dailyTotals === "object" ? session.dailyTotals : {};
   }
   return enqueueWrite(() =>
     setDoc(doc(dbCollection("sessions"), session.id), data, { merge: true })
