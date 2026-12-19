@@ -15,7 +15,7 @@ const firebaseConfig = {
 };
 
 // Konum kontrolü etkin; atölye koordinatını sayfadaki konum düğmesiyle ayarlayın.
-const MAX_MESAFE_METRE = 300;
+const MAX_MESAFE_METRE = 100;
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
 const LOCATION_CHECK_INTERVAL_MS = 30000;
@@ -83,12 +83,13 @@ const FOUNDER_PROFILE_IDS = ["7a5d69de-8e16-40fe-8511-acf5e7f78d8f", "c5963261-3
 const esc = (value = "") => String(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]);
 const initials = (name = "") => name.trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toLocaleUpperCase("tr-TR") || "HH";
 const currentUser = () => state.users.find((user) => user.id === state.currentUserId) || null;
-const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && normalizedProfileName(user) === "esma melike dolmus" && FOUNDER_PROFILE_IDS.includes(user.id));
-const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
-const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizeName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("tr-TR").normalize("NFD").replace(/\p{M}/gu, "").replace(/ı/g, "i");
 const cleanDisplayName = (value) => String(value || "").normalize("NFKC").trim().replace(/\s+/gu, " ");
 const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode(normalizeName(nameKey))].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+const FOUNDER_DOC_ID = stableUserDocumentId("esma melike dolmus");
+const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && (normalizedProfileName(user) === "esma melike dolmus" || FOUNDER_PROFILE_IDS.includes(user.id) || user.id === FOUNDER_DOC_ID));
+const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
+const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
 const displayProfileName = (user) => {
   const name = cleanDisplayName(user?.name);
@@ -313,7 +314,7 @@ function saveLocal() {
   try {
     state.sessions.forEach((session) => {
       const startedAt = sessionStartMs(session);
-      const isActive = !session.endedAt && session.activeSession !== false && session.isInside !== false && Number.isFinite(startedAt);
+      const isActive = !session.endedAt && Number.isFinite(startedAt);
       session.activeSession = isActive;
       session.isInside = isActive;
       session.sessionStartTime = isActive ? startedAt : null;
@@ -421,26 +422,16 @@ function mergeRemoteUsers(remoteUsers) {
 
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
+  if (typeof value === "number") return value;
   const parsed = asDate(value).getTime();
   return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function isRemoteSessionActive(session) {
-  return Boolean(
-    session &&
-    !session.endedAt &&
-    session.activeSession !== false &&
-    session.isInside !== false &&
-    Number.isFinite(sessionStartMs(session))
-  );
 }
 
 function mergeRemoteSessions(remoteSessions) {
   const localById = new Map(state.sessions.map((session) => [session.id, session]));
   const remoteIds = new Set(remoteSessions.map((session) => session.id));
   const seenFingerprints = new Set();
-  const nowMs = Date.now();
+  const sessionsToSync = [];
 
   const visibleRemote = remoteSessions
     .map((session) => canonicalUserId(session.userId) !== session.userId
@@ -461,66 +452,74 @@ function mergeRemoteSessions(remoteSessions) {
     const local = localById.get(remote.id);
     if (!local) return remote;
 
-    const rawLocalVersion = sessionUpdatedAtMs(local);
-    const rawRemoteVersion = sessionUpdatedAtMs(remote);
-    // Saat sapması / gelecekte kalmış updatedAt yüzünden Firestore'un kilitlenmesini önle
-    const localVersion = rawLocalVersion > nowMs + 60000 ? nowMs : rawLocalVersion;
-    const remoteVersion = rawRemoteVersion > nowMs + 60000 ? nowMs : rawRemoteVersion;
+    const localVersion = sessionUpdatedAtMs(local);
+    const remoteVersion = sessionUpdatedAtMs(remote);
 
-    const remoteActive = isRemoteSessionActive(remote);
-    const mergedDailyTotals = { ...(local.dailyTotals || {}), ...(remote.dailyTotals || {}) };
-    for (const [day, value] of Object.entries(local.dailyTotals || {})) {
-      mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
+    if (remoteVersion > localVersion) {
+      return { ...local, ...remote };
     }
 
-    if (remoteActive) {
-      const remoteStart = sessionStartMs(remote);
-      const localStart = sessionStartMs(local);
-      const chosenStart = Number.isFinite(remoteStart) ? remoteStart : localStart;
+    if (localVersion > remoteVersion) {
+      sessionsToSync.push(local);
+      return local;
+    }
+
+    if (local.endedAt && !remote.endedAt) {
+      sessionsToSync.push(local);
+      return local;
+    }
+
+    if (isMemberSummary(local) && isMemberSummary(remote)) {
+      const localTotal = Math.max(0, Number(local.totalMs) || 0);
+      const remoteTotal = Math.max(0, Number(remote.totalMs) || 0);
+      const mergedDailyTotals = { ...(remote.dailyTotals || {}) };
+      for (const [day, value] of Object.entries(local.dailyTotals || {})) {
+        mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
+      }
+
+      if (localTotal > remoteTotal) {
+        const winner = {
+          ...remote,
+          ...local,
+          totalMs: localTotal,
+          dailyTotals: mergedDailyTotals
+        };
+        sessionsToSync.push(winner);
+        return winner;
+      }
+
       return {
         ...local,
         ...remote,
-        startedAt: chosenStart,
-        startTime: chosenStart,
-        sessionStartTime: chosenStart,
-        endedAt: null,
-        durationMs: undefined,
-        activeSession: true,
-        isInside: true,
-        totalMs: Math.max(0, Number(remote.totalMs) || 0, Number(local.totalMs) || 0),
-        dailyTotals: mergedDailyTotals,
-        updatedAt: Math.max(remoteVersion, localVersion)
-      };
-    }
-
-    if (remoteVersion >= localVersion - 5000) {
-      return {
-        ...local,
-        ...remote,
-        totalMs: Math.max(0, Number(remote.totalMs) || 0, Number(local.totalMs) || 0),
+        totalMs: remoteTotal,
         dailyTotals: mergedDailyTotals
       };
     }
 
-    return {
-      ...remote,
-      ...local,
-      totalMs: Math.max(0, Number(local.totalMs) || 0, Number(remote.totalMs) || 0),
-      dailyTotals: mergedDailyTotals
-    };
+    return { ...local, ...remote };
   });
 
   const localOnly = state.sessions.filter((session) =>
     !remoteIds.has(session.id) &&
     !state.deletedSessionIds.has(session.id) &&
-    !state.pendingSessionDeletes.has(session.id)
+    !state.pendingSessionDeletes.has(session.id) &&
+    state.users.some((user) => user.id === canonicalUserId(session.userId))
   );
 
+  sessionsToSync.push(...localOnly);
   state.knownRemoteSessionIds = new Set([...state.knownRemoteSessionIds, ...remoteIds]);
+
   state.sessions = deduplicateSessions([...merged, ...localOnly])
     .sort((a, b) => sessionStartMs(b) - sessionStartMs(a));
 
   saveLocal();
+
+  const uniqueWrites = new Map(sessionsToSync.map((session) => [session.id, session]));
+  uniqueWrites.forEach((session) => {
+    if (!isZeroDurationSession(session) && !state.pendingSessionDeletes.has(session.id)) {
+      void saveSession(session);
+    }
+  });
 }
 
 function enqueueWrite(operation) {
@@ -533,13 +532,11 @@ function enqueueWrite(operation) {
 }
 function setSync(kind, text) {
   const el = $("syncStatus");
-  if (!el) return;
   el.className = `cloud-status ${kind || ""}`;
-  if (el.lastElementChild) el.lastElementChild.textContent = text;
+  el.lastElementChild.textContent = text;
 }
 function toast(message, error = false) {
   const el = $("toast");
-  if (!el) return;
   el.textContent = message;
   el.className = `toast show${error ? " error" : ""}`;
   clearTimeout(state.toastHandle);
@@ -591,8 +588,7 @@ async function connectFirebase() {
     });
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
       try {
-        const docs = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
-        mergeRemoteSessions(docs);
+        mergeRemoteSessions(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
         state.sessionsSnapshotReady = true;
         state.firebaseConnecting = false;
         refreshAfterRemoteSnapshot();
@@ -686,12 +682,6 @@ function saveUser(user) {
   });
 }
 
-function safeFirestoreDate(value, fallbackMs = Date.now()) {
-  const date = asDate(value);
-  if (date instanceof Date && Number.isFinite(date.getTime())) return date;
-  const fallback = new Date(Number.isFinite(Number(fallbackMs)) ? Number(fallbackMs) : Date.now());
-  return Number.isFinite(fallback.getTime()) ? fallback : new Date();
-}
 function saveSession(session) {
   if (!session?.id || !session.userId) return Promise.resolve(false);
   if (!state.firebaseReady) {
@@ -700,27 +690,21 @@ function saveSession(session) {
   }
 
   const { doc, setDoc, deleteField } = state.firestore;
-  const nowMs = Date.now();
-  const rawUpdatedAt = Number(session.updatedAt);
-  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 && rawUpdatedAt <= nowMs + 60000
-    ? rawUpdatedAt
-    : nowMs;
+  const updatedAt = Number(session.updatedAt) || Date.now();
   session.updatedAt = updatedAt;
 
-  const isActive = !session.endedAt && session.activeSession !== false && session.isInside !== false;
-  const startDate = safeFirestoreDate(session.startedAt ?? session.startTime ?? session.sessionStartTime, updatedAt);
   const data = {
     userId: session.userId,
-    startedAt: startDate,
-    startTime: startDate,
+    startedAt: asDate(session.startedAt),
+    startTime: asDate(session.startedAt),
     updatedAt,
-    activeSession: isActive,
-    isInside: isActive,
-    sessionStartTime: isActive ? startDate.getTime() : null
+    activeSession: !session.endedAt,
+    isInside: !session.endedAt,
+    sessionStartTime: session.endedAt ? null : sessionStartMs(session)
   };
 
-  if (!isActive) {
-    data.endedAt = safeFirestoreDate(session.endedAt || nowMs, startDate.getTime());
+  if (session.endedAt) {
+    data.endedAt = asDate(session.endedAt);
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
   } else {
     data.endedAt = deleteField();
@@ -877,7 +861,7 @@ async function afterAuthenticatedSessionStart(user) {
     return;
   }
   if (!activeSessionFor(user.id) && state.locationReady && state.location) {
-    const allowed = await checkLocation({ silent: false });
+    const allowed = await checkLocation({ silent: true });
     if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
@@ -899,7 +883,7 @@ async function tryAutoStartSessionOnVisit() {
 
   state.autoStartBusy = true;
   try {
-    const allowed = await checkLocation({ silent: false });
+    const allowed = await checkLocation({ silent: true });
     if (allowed && !activeSessionFor(user.id) && state.currentUserId === user.id) {
       const startedAt = Date.now();
       const session = startMemberSession(user, startedAt);
@@ -1000,13 +984,21 @@ async function handleAuth(event) {
         $("fullName").value = duplicate.name;
         return;
       }
-      const remoteNameMatches = await findRemoteUsersByName(nameKey);
+      if (state.deviceOwnerId) {
+        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; giriş yap sekmesinden mevcut hesabını aç.";
+        return;
+      }
+      const [remoteNameMatches, remoteDeviceMatch] = await Promise.all([findRemoteUsersByName(nameKey), findRemoteDuplicate("deviceId", state.deviceId)]);
       if (remoteNameMatches.length) {
         const remoteNameMatch = remoteNameMatches.find((user) => user.pinHash === pinHash) || remoteNameMatches[0];
         if (remoteNameMatch.pinHash && remoteNameMatch.pinHash === pinHash) { useExistingUser(remoteNameMatch); return; }
         errorEl.textContent = "Bu ad zaten kayıtlı. İkinci hesap açamazsın; giriş yap veya PIN'ini yenile.";
         switchMode("login");
         $("fullName").value = remoteNameMatch.name;
+        return;
+      }
+      if (remoteDeviceMatch) {
+        errorEl.textContent = "Bu cihazda zaten bir profil kayıtlı. Yeni profil açamazsın; mevcut hesabınla giriş yap.";
         return;
       }
       const user = {
@@ -1068,7 +1060,7 @@ async function handleAuth(event) {
       if (!state.users.some((item) => item.id === user.id)) state.users.push(user);
       state.rememberMe = $("rememberMe").checked;
       state.currentUserId = user.id;
-      state.deviceOwnerId = user.id;
+      if (!state.deviceOwnerId) state.deviceOwnerId = user.id;
       closeLeftoverSessionOnLogin(user);
       state.activeSessionId = activeSessionFor(user.id)?.id || null;
       saveLocal();
@@ -1117,7 +1109,7 @@ function setWorkshopLocation() {
     button.textContent = "Şu Anki Konumumu Atölye Olarak Ayarla";
     const message = error.code === error.PERMISSION_DENIED ? "Konum izni verilmedi. Tarayıcı ayarlarından konum iznini aç." : "GPS konumu alınamadı. HTTPS bağlantısı ve cihaz konumunu kontrol et.";
     toast(message, true);
-  }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 0 });
+  }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
 }
 
 async function checkLocation({ silent = false } = {}) {
@@ -1143,19 +1135,9 @@ async function checkLocation({ silent = false } = {}) {
       throw new Error("Cihaz geçerli bir konum bilgisi döndürmedi.");
     }
 
-    const accuracy = Number(position?.coords?.accuracy) || 0;
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
-    const isRoughNetworkLocation = accuracy > 1500;
-    const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 8000) : Math.min(accuracy, 350);
-    const effectiveDistance = Math.max(0, distance - tolerance);
-
-    if (!Number.isFinite(distance) || effectiveDistance > MAX_MESAFE_METRE) {
-      if (!silent) {
-        const hint = isRoughNetworkLocation
-          ? " (PC/Ağ konumu tahmini)"
-          : ` (GPS ±${Math.round(accuracy)} m)`;
-        toast(`Atölye sınırının dışındasın (~${Math.round(distance)} m${hint}).`, true);
-      }
+    if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
+      if (!silent) toast(`Atölye sınırının dışındasın (${Math.round(distance)} m). Giriş engellendi.`, true);
       return false;
     }
 
@@ -1168,51 +1150,19 @@ async function checkLocation({ silent = false } = {}) {
   }
 }
 
-function readSinglePosition(options) {
+function getDevicePosition() {
   return new Promise((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(resolve, reject, options);
-  });
-}
-
-async function getDevicePosition() {
-  if (!navigator.geolocation) {
-    throw new Error("Bu cihaz konum bilgisini desteklemiyor.");
-  }
-
-  const samples = [];
-  const attempts = [
-    { enableHighAccuracy: true, timeout: 7000, maximumAge: 0 },
-    { enableHighAccuracy: true, timeout: 7000, maximumAge: 30000 },
-    { enableHighAccuracy: false, timeout: 5000, maximumAge: 120000 }
-  ];
-
-  let lastError = null;
-  for (const opts of attempts) {
     try {
-      const pos = await readSinglePosition(opts);
-      if (pos && Number.isFinite(Number(pos.coords?.latitude)) && Number.isFinite(Number(pos.coords?.longitude))) {
-        samples.push(pos);
-        const acc = Number(pos.coords?.accuracy) || Infinity;
-        if (acc <= 35 && opts.maximumAge === 0) {
-          return pos;
-        }
-      }
-    } catch (err) {
-      lastError = err;
-      if (err?.code === 1) break;
+      if (!navigator.geolocation) { reject(new Error("Bu cihaz konum bilgisini desteklemiyor.")); return; }
+      navigator.geolocation.getCurrentPosition(
+        resolve,
+        (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+      );
+    } catch (error) {
+      reject(error);
     }
-  }
-
-  if (samples.length) {
-    samples.sort((a, b) => (Number(a.coords?.accuracy) || Infinity) - (Number(b.coords?.accuracy) || Infinity));
-    return samples[0];
-  }
-
-  throw new Error(
-    lastError?.code === 1
-      ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin."
-      : "GPS konumu alınamadı. Konum servisini kontrol et."
-  );
+  });
 }
 
 function workshopDistance(position) {
@@ -1347,14 +1297,11 @@ function startMemberSession(user, startedAt = Date.now()) {
     sessionStartTime: actualStart,
     sessionDate: localDateKey(new Date(actualStart)),
     endedAt: null,
-    durationMs: undefined,
     activeSession: true,
     isInside: true,
     updatedAt: actualStart
   });
 
-  state.deletedSessionIds.delete(sessionId);
-  state.pendingSessionDeletes.delete(sessionId);
   state.activeSessionId = session.id;
   return session;
 }
@@ -1381,7 +1328,7 @@ function closeActiveSessionsNow(user, endedAt = Date.now()) {
     session.sessionStartTime = null;
     session.activeSession = false;
     session.isInside = false;
-    session.updatedAt = finalEndedAt;
+    session.updatedAt = Date.now();
   });
 
   if (sessions.length) {
@@ -1428,11 +1375,9 @@ async function checkActiveWorkshopLocation() {
     const distance = workshopDistance(position);
     state.lastLocationCheckAt = Date.now();
 
-    const accuracy = Number(position?.coords?.accuracy) || 0;
-    const effectiveDistance = Math.max(0, distance - Math.min(accuracy, 150));
-    if (!Number.isFinite(distance) || (effectiveDistance > MAX_MESAFE_METRE && distance > MAX_MESAFE_METRE + 150)) {
+    if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
       state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-      if (state.outsideLocationSamples >= 3) {
+      if (state.outsideLocationSamples >= 2) {
         await closeSessionAfterLeavingWorkshop("Atölye sınırının dışında olduğun doğrulandı; oturum kapatıldı ve süre kaydedildi.");
       }
       return;
@@ -1468,19 +1413,11 @@ function signOut() {
 }
 
 function renderActive() {
-  const seenUsers = new Set();
-  const active = state.sessions
-    .filter((session) => !session.endedAt && session.activeSession !== false && session.isInside !== false && Number.isFinite(sessionStartMs(session)))
-    .filter((session) => {
-      const uid = canonicalUserId(session.userId);
-      if (!uid || seenUsers.has(uid)) return false;
-      seenUsers.add(uid);
-      const user = state.users.find((person) => person.id === uid || person.id === session.userId);
-      if (state.departmentFilter === "Tümü") return true;
-      return user?.department === state.departmentFilter;
-    })
+  const active = uniqueUsers()
+    .filter((user) => state.departmentFilter === "Tümü" || user.department === state.departmentFilter)
+    .map((user) => activeSessionFor(user.id))
+    .filter(Boolean)
     .sort((a, b) => sessionStartMs(a) - sessionStartMs(b));
-
   $("activeCount").textContent = String(active.length);
   $("activeCountLabel").textContent = `${active.length} KİŞİ`;
   if (!active.length) {
@@ -1489,11 +1426,9 @@ function renderActive() {
     return;
   }
   $("activeList").innerHTML = active.map((session) => {
-    const uid = canonicalUserId(session.userId);
-    const user = state.users.find((person) => person.id === uid || person.id === session.userId);
-    const displayName = user?.name || "Üye yükleniyor…";
-    const deptName = user?.department || "Birim";
-    return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(displayName))}</span><span><span class="member-name">${esc(displayName)}</span><span class="member-dept">${esc(deptName)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
+    const user = state.users.find((person) => person.id === session.userId);
+    if (!user) return "";
+    return `<div class="member-row"><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="entry-time">Giriş ${formatTime(session.startedAt)}</span><span class="elapsed-pill">${clockDuration(sessionClockMs(session))}</span></div>`;
   }).join("");
 }
 
@@ -1830,7 +1765,7 @@ function render() {
   const todays = session ? sessionClockMs(session, now) : 0;
   $("todayTime").textContent = prettyDuration(todays);
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
-  $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı (Aynı yer modu)` : "Önce atölye GPS konumunu ayarla";
+  $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı` : "Önce atölye GPS konumunu ayarla";
   $("locationState").textContent = state.location ? `${MAX_MESAFE_METRE} M` : "GEREKLİ";
   $("setLocationButton").hidden = !canManageWorkshopLocation(user);
   $("setLocationButton").disabled = !canManageWorkshopLocation(user);
@@ -2004,4 +1939,3 @@ function boot() {
 }
 try { boot(); }
 catch (error) { console.error("App startup failed:", error); }
-```[cite: 9]
