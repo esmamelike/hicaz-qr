@@ -1449,38 +1449,18 @@ function renderRanking(now) {
   $("rankingList").innerHTML = totals.map(({ user, total }, index) => `<div class="rank-row"><span class="rank-position">${index + 1}</span><div class="member-identity"><span class="member-avatar">${esc(initials(user.name))}</span><span><span class="member-name">${esc(user.name)}</span><span class="member-dept">${esc(user.department)}</span></span></div><span class="rank-value">${prettyDuration(total)}</span></div>`).join("");
 }
 
-function renderDepartmentRanking(now) {
-  if (!canViewRanking()) {
-    if ($("departmentRankingList")) $("departmentRankingList").innerHTML = "";
-    return;
-  }
-  const medals = ["🥇", "🥈", "🥉"];
-  const rows = DEPARTMENTS.map((department) => {
-    const members = uniqueUsers().filter((user) => user.department === department);
-    return { department, members: members.length, total: members.reduce((sum, user) => sum + totalMs(user.id, now), 0) };
-  }).sort((a, b) => b.total - a.total || a.department.localeCompare(b.department, "tr"));
-  $("departmentRankingList").innerHTML = rows.map((row, index) => `<button type="button" class="department-rank-row${state.departmentFilter === row.department ? " filtered" : ""}" data-department="${esc(row.department)}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; kişi sıralamasını filtrele"><span class="department-rank-number">${index + 1}.</span><span class="department-rank-medal" aria-hidden="true">${medals[index] || ""}</span><span class="department-rank-name">${esc(row.department)}</span><strong class="department-rank-time">${prettyDuration(row.total)}</strong><span class="department-rank-members">${row.members} üye</span></button>`).join("");
+function renderDepartmentRanking() {
+  const el = $("departmentRankingList");
+  if (!el) return;
+  el.hidden = true;
+  el.innerHTML = "";
 }
 
-function renderDepartmentSummary(now) {
+function renderDepartmentSummary() {
   const el = $("departmentSummary");
   if (!el) return;
-  if (!canViewRanking()) {
-    el.hidden = true;
-    el.innerHTML = "";
-    return;
-  }
-  el.hidden = false;
-  const medals = ["🥇", "🥈", "🥉"];
-  const rows = DEPARTMENTS.map((department) => {
-    const members = uniqueUsers().filter((user) => user.department === department);
-    const total = members.reduce((sum, user) => sum + totalMs(user.id, now), 0);
-    return { department, members: members.length, total };
-  }).sort((a, b) => b.total - a.total || a.department.localeCompare(b.department, "tr"));
-  el.innerHTML = rows.map((row, index) => {
-    const selected = state.departmentFilter === row.department;
-    return `<button type="button" class="department-total${selected ? " selected" : ""}" data-department="${esc(row.department)}" aria-pressed="${selected}" aria-label="${index + 1}. sırada ${esc(row.department)}, ${prettyDuration(row.total)}, ${row.members} üye; filtrele"><span class="department-total-rank"><span aria-hidden="true">${medals[index] || ""}</span><b>${index + 1}.</b></span><span class="department-total-name">${esc(row.department)}</span><strong>${prettyDuration(row.total)}</strong><small>${row.members} takım üyesi · filtrele</small></button>`;
-  }).join("");
+  el.hidden = true;
+  el.innerHTML = "";
 }
 
 async function refreshManagerUsers(force = false) {
@@ -1728,9 +1708,9 @@ function setDepartmentFilter(department) {
     button.setAttribute("aria-pressed", String(selected));
   });
   const now = Date.now();
-  renderDepartmentSummary(now);
+  renderDepartmentSummary();
   renderActive();
-  renderDepartmentRanking(now);
+  renderDepartmentRanking();
   renderRanking(now);
 }
 
@@ -1799,9 +1779,9 @@ function render() {
     $("rankingPanel").hidden = !allowRanking || activeTab !== "rankingPanel";
   }
 
-  renderDepartmentSummary(now);
+  renderDepartmentSummary();
   renderActive();
-  renderDepartmentRanking(now);
+  renderDepartmentRanking();
   renderRanking(now);
   renderManagerPanel(now);
 }
@@ -1821,14 +1801,18 @@ function setTab(panelId) {
   $("activePanel").hidden = panelId !== "activePanel";
   $("rankingPanel").hidden = !canViewRanking() || panelId !== "rankingPanel";
 }
-function setRankingView(view) {
-  const people = view === "people";
-  $("departmentRankView").hidden = people;
-  $("peopleRankView").hidden = !people;
-  $("departmentRankTab").classList.toggle("active", !people);
-  $("departmentRankTab").setAttribute("aria-selected", String(!people));
-  $("peopleRankTab").classList.toggle("active", people);
-  $("peopleRankTab").setAttribute("aria-selected", String(people));
+function setRankingView() {
+  if ($("departmentRankView")) $("departmentRankView").hidden = true;
+  if ($("peopleRankView")) $("peopleRankView").hidden = false;
+  if ($("departmentRankTab")) {
+    $("departmentRankTab").hidden = true;
+    $("departmentRankTab").classList.remove("active");
+    $("departmentRankTab").setAttribute("aria-selected", "false");
+  }
+  if ($("peopleRankTab")) {
+    $("peopleRankTab").classList.add("active");
+    $("peopleRankTab").setAttribute("aria-selected", "true");
+  }
 }
 
 function captureWorkshopQrRequest() {
@@ -1873,7 +1857,7 @@ function boot() {
   $("modalClose").addEventListener("click", closeAuth);
   document.querySelectorAll(".auth-tab").forEach((tab) => tab.addEventListener("click", () => switchMode(tab.dataset.mode)));
   document.querySelectorAll(".tab").forEach((tab) => tab.addEventListener("click", () => setTab(tab.dataset.tab)));
-  document.querySelectorAll(".ranking-switch-button").forEach((button) => button.addEventListener("click", () => setRankingView(button.dataset.rankingView)));
+  document.querySelectorAll(".ranking-switch-button").forEach((button) => button.addEventListener("click", () => setRankingView("people")));
   $("departmentRankingList").addEventListener("click", (event) => {
     const row = event.target.closest(".department-rank-row");
     if (row) { setDepartmentFilter(row.dataset.department); setRankingView("people"); }
@@ -1906,6 +1890,7 @@ function boot() {
   $("pin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("resetPin").addEventListener("input", (event) => { event.currentTarget.value = event.currentTarget.value.replace(/\D/g, "").slice(0, 4); });
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
+  setRankingView("people");
   render();
   state.timerHandle = setInterval(render, 1000);
   const safeLocationCheck = () => {
