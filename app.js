@@ -313,7 +313,7 @@ function saveLocal() {
   try {
     state.sessions.forEach((session) => {
       const startedAt = sessionStartMs(session);
-      const isActive = !session.endedAt && Number.isFinite(startedAt);
+      const isActive = !session.endedAt && session.activeSession !== false && session.isInside !== false && Number.isFinite(startedAt);
       session.activeSession = isActive;
       session.isInside = isActive;
       session.sessionStartTime = isActive ? startedAt : null;
@@ -421,16 +421,26 @@ function mergeRemoteUsers(remoteUsers) {
 
 function sessionUpdatedAtMs(session) {
   const value = session?.updatedAt;
-  if (typeof value === "number") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
   const parsed = asDate(value).getTime();
   return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isRemoteSessionActive(session) {
+  return Boolean(
+    session &&
+    !session.endedAt &&
+    session.activeSession !== false &&
+    session.isInside !== false &&
+    Number.isFinite(sessionStartMs(session))
+  );
 }
 
 function mergeRemoteSessions(remoteSessions) {
   const localById = new Map(state.sessions.map((session) => [session.id, session]));
   const remoteIds = new Set(remoteSessions.map((session) => session.id));
   const seenFingerprints = new Set();
-  const sessionsToSync = [];
+  const nowMs = Date.now();
 
   const visibleRemote = remoteSessions
     .map((session) => canonicalUserId(session.userId) !== session.userId
@@ -451,51 +461,53 @@ function mergeRemoteSessions(remoteSessions) {
     const local = localById.get(remote.id);
     if (!local) return remote;
 
-    const localVersion = sessionUpdatedAtMs(local);
-    const remoteVersion = sessionUpdatedAtMs(remote);
+    const rawLocalVersion = sessionUpdatedAtMs(local);
+    const rawRemoteVersion = sessionUpdatedAtMs(remote);
+    // Saat sapması / gelecekte kalmış updatedAt yüzünden Firestore'un kilitlenmesini önle
+    const localVersion = rawLocalVersion > nowMs + 60000 ? nowMs : rawLocalVersion;
+    const remoteVersion = rawRemoteVersion > nowMs + 60000 ? nowMs : rawRemoteVersion;
 
-    if (remoteVersion > localVersion) {
-      return { ...local, ...remote };
+    const remoteActive = isRemoteSessionActive(remote);
+    const mergedDailyTotals = { ...(local.dailyTotals || {}), ...(remote.dailyTotals || {}) };
+    for (const [day, value] of Object.entries(local.dailyTotals || {})) {
+      mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
     }
 
-    if (localVersion > remoteVersion) {
-      sessionsToSync.push(local);
-      return local;
-    }
-
-    if (local.endedAt && !remote.endedAt) {
-      sessionsToSync.push(local);
-      return local;
-    }
-
-    if (isMemberSummary(local) && isMemberSummary(remote)) {
-      const localTotal = Math.max(0, Number(local.totalMs) || 0);
-      const remoteTotal = Math.max(0, Number(remote.totalMs) || 0);
-      const mergedDailyTotals = { ...(remote.dailyTotals || {}) };
-      for (const [day, value] of Object.entries(local.dailyTotals || {})) {
-        mergedDailyTotals[day] = Math.max(0, Number(mergedDailyTotals[day]) || 0, Number(value) || 0);
-      }
-
-      if (localTotal > remoteTotal) {
-        const winner = {
-          ...remote,
-          ...local,
-          totalMs: localTotal,
-          dailyTotals: mergedDailyTotals
-        };
-        sessionsToSync.push(winner);
-        return winner;
-      }
-
+    if (remoteActive) {
+      const remoteStart = sessionStartMs(remote);
+      const localStart = sessionStartMs(local);
+      const chosenStart = Number.isFinite(remoteStart) ? remoteStart : localStart;
       return {
         ...local,
         ...remote,
-        totalMs: remoteTotal,
+        startedAt: chosenStart,
+        startTime: chosenStart,
+        sessionStartTime: chosenStart,
+        endedAt: null,
+        durationMs: undefined,
+        activeSession: true,
+        isInside: true,
+        totalMs: Math.max(0, Number(remote.totalMs) || 0, Number(local.totalMs) || 0),
+        dailyTotals: mergedDailyTotals,
+        updatedAt: Math.max(remoteVersion, localVersion)
+      };
+    }
+
+    if (remoteVersion >= localVersion - 5000) {
+      return {
+        ...local,
+        ...remote,
+        totalMs: Math.max(0, Number(remote.totalMs) || 0, Number(local.totalMs) || 0),
         dailyTotals: mergedDailyTotals
       };
     }
 
-    return { ...local, ...remote };
+    return {
+      ...remote,
+      ...local,
+      totalMs: Math.max(0, Number(local.totalMs) || 0, Number(remote.totalMs) || 0),
+      dailyTotals: mergedDailyTotals
+    };
   });
 
   const localOnly = state.sessions.filter((session) =>
@@ -504,20 +516,11 @@ function mergeRemoteSessions(remoteSessions) {
     !state.pendingSessionDeletes.has(session.id)
   );
 
-  sessionsToSync.push(...localOnly);
   state.knownRemoteSessionIds = new Set([...state.knownRemoteSessionIds, ...remoteIds]);
-
   state.sessions = deduplicateSessions([...merged, ...localOnly])
     .sort((a, b) => sessionStartMs(b) - sessionStartMs(a));
 
   saveLocal();
-
-  const uniqueWrites = new Map(sessionsToSync.map((session) => [session.id, session]));
-  uniqueWrites.forEach((session) => {
-    if (!isZeroDurationSession(session) && !state.pendingSessionDeletes.has(session.id)) {
-      void saveSession(session);
-    }
-  });
 }
 
 function enqueueWrite(operation) {
@@ -530,11 +533,13 @@ function enqueueWrite(operation) {
 }
 function setSync(kind, text) {
   const el = $("syncStatus");
+  if (!el) return;
   el.className = `cloud-status ${kind || ""}`;
-  el.lastElementChild.textContent = text;
+  if (el.lastElementChild) el.lastElementChild.textContent = text;
 }
 function toast(message, error = false) {
   const el = $("toast");
+  if (!el) return;
   el.textContent = message;
   el.className = `toast show${error ? " error" : ""}`;
   clearTimeout(state.toastHandle);
@@ -587,7 +592,6 @@ async function connectFirebase() {
     onSnapshot(query(collection(state.db, "teams", TEAM_ID, "sessions"), orderBy("startedAt", "desc")), (snapshot) => {
       try {
         const docs = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
-        // Aktif oturumlarda userId henüz state.users içinde yoksa gecikmeden render et
         mergeRemoteSessions(docs);
         state.sessionsSnapshotReady = true;
         state.firebaseConnecting = false;
@@ -696,23 +700,27 @@ function saveSession(session) {
   }
 
   const { doc, setDoc, deleteField } = state.firestore;
+  const nowMs = Date.now();
   const rawUpdatedAt = Number(session.updatedAt);
-  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
+  const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 && rawUpdatedAt <= nowMs + 60000
+    ? rawUpdatedAt
+    : nowMs;
   session.updatedAt = updatedAt;
 
+  const isActive = !session.endedAt && session.activeSession !== false && session.isInside !== false;
   const startDate = safeFirestoreDate(session.startedAt ?? session.startTime ?? session.sessionStartTime, updatedAt);
   const data = {
     userId: session.userId,
     startedAt: startDate,
     startTime: startDate,
     updatedAt,
-    activeSession: !session.endedAt,
-    isInside: !session.endedAt,
-    sessionStartTime: session.endedAt ? null : startDate.getTime()
+    activeSession: isActive,
+    isInside: isActive,
+    sessionStartTime: isActive ? startDate.getTime() : null
   };
 
-  if (session.endedAt) {
-    data.endedAt = safeFirestoreDate(session.endedAt, startDate.getTime());
+  if (!isActive) {
+    data.endedAt = safeFirestoreDate(session.endedAt || nowMs, startDate.getTime());
     data.durationMs = Math.max(0, Number(session.durationMs) || 0);
   } else {
     data.endedAt = deleteField();
@@ -1137,8 +1145,6 @@ async function checkLocation({ silent = false } = {}) {
 
     const accuracy = Number(position?.coords?.accuracy) || 0;
     const distance = distanceMeters(userLatitude, userLongitude, latitude, longitude);
-    // Bilgisayar/IP konumlarında accuracy çok yüksek (örn. 1000-50000m) gelebilir.
-    // Gerçek GPS/Wi-Fi sapması için toleransı makul tutalım.
     const isRoughNetworkLocation = accuracy > 1500;
     const tolerance = isRoughNetworkLocation ? Math.min(accuracy, 8000) : Math.min(accuracy, 350);
     const effectiveDistance = Math.max(0, distance - tolerance);
@@ -1187,7 +1193,6 @@ async function getDevicePosition() {
       if (pos && Number.isFinite(Number(pos.coords?.latitude)) && Number.isFinite(Number(pos.coords?.longitude))) {
         samples.push(pos);
         const acc = Number(pos.coords?.accuracy) || Infinity;
-        // Eğer 35m altında çok net bir GPS kilidi geldiyse hemen kabul et
         if (acc <= 35 && opts.maximumAge === 0) {
           return pos;
         }
@@ -1342,11 +1347,14 @@ function startMemberSession(user, startedAt = Date.now()) {
     sessionStartTime: actualStart,
     sessionDate: localDateKey(new Date(actualStart)),
     endedAt: null,
+    durationMs: undefined,
     activeSession: true,
     isInside: true,
     updatedAt: actualStart
   });
 
+  state.deletedSessionIds.delete(sessionId);
+  state.pendingSessionDeletes.delete(sessionId);
   state.activeSessionId = session.id;
   return session;
 }
@@ -1373,7 +1381,7 @@ function closeActiveSessionsNow(user, endedAt = Date.now()) {
     session.sessionStartTime = null;
     session.activeSession = false;
     session.isInside = false;
-    session.updatedAt = Date.now();
+    session.updatedAt = finalEndedAt;
   });
 
   if (sessions.length) {
@@ -1996,3 +2004,4 @@ function boot() {
 }
 try { boot(); }
 catch (error) { console.error("App startup failed:", error); }
+```[cite: 9]
