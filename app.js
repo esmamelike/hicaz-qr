@@ -1,4 +1,4 @@
-﻿// ── Firebase kurulumu ─────────────────────────────────────────────────────
+// ── Firebase kurulumu ─────────────────────────────────────────────────────
 const firebaseConfig = {
   apiKey: "AIzaSyDr4KeH6vbqy4GXzdk7TxfMI481SWi5BPg",
   authDomain: "hicaz-atolye.firebaseapp.com",
@@ -9,7 +9,10 @@ const firebaseConfig = {
   measurementId: "G-3S0TL3WZSM"
 };
 
-const MAX_MESAFE_METRE = 500;
+const MAX_MESAFE_METRE = 200;
+const MAX_WORKSHOP_FIX_ACCURACY_METRES = 100;
+// Koordinatları atölye konumuna göre doldurun; null değerler varsayılanı devre dışı bırakır.
+const DEFAULT_WORKSHOP_LOCATION = { latitude: 41.2137952, longitude: 32.6534254, accuracy: 25, source: "default" };
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
 const LOCATION_CHECK_INTERVAL_MS = 30000;
@@ -101,7 +104,19 @@ const stableUserDocumentId = (nameKey) => `member-${[...new TextEncoder().encode
 const FOUNDER_DOC_ID = stableUserDocumentId("esma melike dolmus");
 const normalizedProfileName = (user) => normalizeName(user?.nameKey || user?.name || "");
 const canManageWorkshopLocation = (user = currentUser()) => Boolean(user && (normalizedProfileName(user) === "esma melike dolmus" || FOUNDER_PROFILE_IDS.includes(user.id) || user.id === FOUNDER_DOC_ID));
-const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true || user.role === "captain"));
+const isApprovedCaptain = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || user.captainApproved === true));
+const canUpdateWorkshopLocation = (user = currentUser()) => Boolean(user && (canManageWorkshopLocation(user) || isApprovedCaptain(user)));
+function isValidWorkshopLocation(location) {
+  const latitude = Number(location?.latitude);
+  const longitude = Number(location?.longitude);
+  return Number.isFinite(latitude) && latitude >= -90 && latitude <= 90 && Number.isFinite(longitude) && longitude >= -180 && longitude <= 180;
+}
+function configuredDefaultWorkshopLocation() {
+  return isValidWorkshopLocation(DEFAULT_WORKSHOP_LOCATION) ? { ...DEFAULT_WORKSHOP_LOCATION } : null;
+}
+function lastKnownWorkshopLocation() {
+  return isValidWorkshopLocation(state.location) ? { ...state.location, source: state.location.source || "local-cache" } : null;
+}
 const canViewRanking = (user = currentUser()) => Boolean(canManageWorkshopLocation(user) || isApprovedCaptain(user));
 const displayProfileName = (user) => {
   const name = cleanDisplayName(user?.name);
@@ -759,15 +774,16 @@ async function connectFirebase() {
     dbSdk.onSnapshot(locationRef, (snapshot) => {
       try {
         if (snapshot.exists()) {
-          state.location = snapshot.data();
+          const remoteLocation = snapshot.data();
+          state.location = isValidWorkshopLocation(remoteLocation) ? remoteLocation : (configuredDefaultWorkshopLocation() || lastKnownWorkshopLocation());
           state.locationReady = true;
           saveLocal();
           render();
-        } else if (state.location) {
-          state.locationReady = true;
-          saveLocation(state.location, false);
         } else {
+          state.location = configuredDefaultWorkshopLocation() || lastKnownWorkshopLocation();
           state.locationReady = true;
+          if (state.location) saveLocal();
+          render();
         }
         if (state.qrEntryPending) void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       } catch (failure) {
@@ -987,6 +1003,8 @@ function refreshAfterRemoteSnapshot() {
   render();
 }
 function saveLocation(location, notify = true) {
+  if (!isValidWorkshopLocation(location)) throw new Error("Atölye konumu geçersiz.");
+  location = { ...location, latitude: Number(location.latitude), longitude: Number(location.longitude) };
   state.location = location;
   state.locationReady = true;
   saveLocal();
@@ -1004,6 +1022,12 @@ function saveLocation(location, notify = true) {
       setSync("error", "Konum eşitlenemedi");
       if (notify) toast("Konum bu cihazda kaydedildi; Firestore eşitlemesi başarısız oldu.", true);
     });
+}
+function resetWorkshopLocation() {
+  if (!canManageWorkshopLocation()) { toast("Varsayılan konuma yalnızca yönetici dönebilir.", true); return; }
+  const fallback = configuredDefaultWorkshopLocation();
+  if (!fallback) { toast("Sabit atölye koordinatı henüz tanımlanmamış.", true); return; }
+  void saveLocation(fallback).then(() => toast("Sabit atölye konumu etkinleştirildi."));
 }
 
 async function hashPin(pin) {
@@ -1089,13 +1113,10 @@ async function createUserIfAbsent(user) {
 async function startSessionIfFree(user) {
   await refreshOwnSummaryFromServer(user);
   if (state.currentUserId !== user.id) return null;
-  if (activeSessionFor(user.id)) {
-    void sendHeartbeat().catch(() => {});
-    render();
-    return null;
-  }
   const startedAt = Date.now();
-  const session = startMemberSession(user, startedAt);
+  const transition = await transitionMemberSessionAtomically(user, "start", startedAt);
+  if (!transition.changed) { render(); return null; }
+  const session = transition.session;
   state.activeSessionId = session.id;
   state.outsideLocationSamples = 0;
   state.lastLocationCheckAt = startedAt;
@@ -1103,6 +1124,51 @@ async function startSessionIfFree(user) {
   render();
   const saved = await saveSession(session);
   return { session, saved };
+}
+
+async function transitionMemberSessionAtomically(user, action, at = Date.now()) {
+  if (!user?.id || !state.firebaseReady || typeof state.firestore?.runTransaction !== "function") {
+    if (action === "start" && !activeSessionFor(user?.id)) return { changed: true, session: startMemberSession(user, at), localOnly: true };
+    if (action === "close") {
+      const closed = closeActiveSessionsNow(user, at);
+      return { changed: closed.length > 0, session: closed[0] || null, localOnly: true };
+    }
+    return { changed: false, session: activeSessionFor(user?.id) };
+  }
+  const { doc, runTransaction } = state.firestore;
+  const reference = doc(dbCollection("sessions"), memberSessionId(user.id));
+  const committed = await runTransaction(state.db, async (transaction) => {
+    const snapshot = await transaction.get(reference);
+    const localSummary = state.sessions.find((item) => item.id === memberSessionId(user.id) && isMemberSummary(item));
+    const prior = snapshot.exists()
+      ? prepareRemoteSession({ id: snapshot.id, ...snapshot.data() })
+      : (localSummary ? prepareRemoteSession({ ...localSummary }) : null);
+    const priorActive = Boolean(prior && !prior.endedAt && Number.isFinite(sessionStartMs(prior)));
+    if (action === "start" && priorActive) return { changed: false, session: prior };
+    if (action === "close" && !priorActive) return { changed: false, session: prior };
+    let next;
+    if (action === "start") {
+      next = { ...(prior || {}), id: memberSessionId(user.id), userId: user.id, recordType: "member-summary", totalMs: Math.max(0, Number(prior?.totalMs) || 0), dailyTotals: { ...(prior?.dailyTotals || {}) }, startedAt: at, startTime: at, sessionStartTime: at, sessionDate: localDateKey(at), endedAt: null, activeSession: true, isInside: true, updatedAt: at };
+    } else {
+      next = { ...prior, totalMs: Math.max(0, Number(prior.totalMs) || 0), dailyTotals: { ...(prior.dailyTotals || {}) } };
+      const startedAt = sessionStartMs(prior);
+      const endedAt = Math.max(at, startedAt);
+      next.totalMs += endedAt - startedAt;
+      addElapsedByLocalDay(next.dailyTotals, startedAt, endedAt);
+      next.startedAt = startedAt;
+      next.startTime = startedAt;
+      next.sessionStartTime = null;
+      next.endedAt = endedAt;
+      next.activeSession = false;
+      next.isInside = false;
+      next.durationMs = endedAt - startedAt;
+      next.updatedAt = endedAt;
+    }
+    transaction.set(reference, buildSessionPayload(next), { merge: true });
+    return { changed: true, session: next };
+  });
+  if (committed.session) applyRemoteSession(committed.session);
+  return committed;
 }
 
 async function afterAuthenticatedSessionStart(user) {
@@ -1114,7 +1180,7 @@ async function afterAuthenticatedSessionStart(user) {
     return;
   }
   try {
-    // await closeLeftoverSessionOnLogin(user);
+    await closeLeftoverSessionOnLogin(user);
     if (state.currentUserId !== user.id) return;
     if (activeSessionFor(user.id)) {
       render();
@@ -1337,13 +1403,19 @@ function distanceMeters(lat1, lon1, lat2, lon2) {
 }
 function setWorkshopLocation() {
   const user = currentUser();
-  if (!canManageWorkshopLocation(user)) { toast("Atölye konumunu yalnızca Esma güncelleyebilir.", true); return; }
+  if (!canUpdateWorkshopLocation(user)) { toast("Atölye konumunu yalnızca yetkili veya onaylı kaptan güncelleyebilir.", true); return; }
   if (!navigator.geolocation) { toast("Bu tarayıcı konum bilgisini desteklemiyor.", true); return; }
   const button = $("setLocationButton");
   button.disabled = true;
   button.textContent = "Konum alınıyor…";
   navigator.geolocation.getCurrentPosition((position) => {
-    if (state.currentUserId !== user.id || !canManageWorkshopLocation()) { button.disabled = false; render(); return; }
+    if (state.currentUserId !== user.id || !canUpdateWorkshopLocation(user)) { button.disabled = false; render(); return; }
+    if (!Number.isFinite(position.coords.accuracy) || position.coords.accuracy > MAX_WORKSHOP_FIX_ACCURACY_METRES) {
+      button.disabled = false;
+      render();
+      toast(`GPS sapması ${Math.round(position.coords.accuracy || 0)} m. Konum kaydedilmedi; daha iyi GPS sinyali bekle.`, true);
+      return;
+    }
     saveLocation({
       latitude: position.coords.latitude,
       longitude: position.coords.longitude,
@@ -1366,10 +1438,13 @@ async function checkLocation({ silent = false } = {}) {
     return false;
   }
 
+  if (!isValidWorkshopLocation(state.location)) {
+    state.location = configuredDefaultWorkshopLocation();
+    if (state.location) saveLocal();
+  }
   const latitude = Number(state.location?.latitude);
   const longitude = Number(state.location?.longitude);
-  if (!state.location || !Number.isFinite(latitude) || !Number.isFinite(longitude) ||
-      latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+  if (!isValidWorkshopLocation(state.location)) {
     if (!silent) toast("Atölye konumu ayarlı değil. Yönetici atölye GPS konumunu kaydetmeden giriş yapılamaz.", true);
     return false;
   }
@@ -1378,7 +1453,8 @@ async function checkLocation({ silent = false } = {}) {
     const position = await getDevicePosition();
     const userLatitude = Number(position?.coords?.latitude);
     const userLongitude = Number(position?.coords?.longitude);
-    if (!Number.isFinite(userLatitude) || !Number.isFinite(userLongitude)) {
+    const accuracy = Number(position?.coords?.accuracy);
+    if (!Number.isFinite(userLatitude) || !Number.isFinite(userLongitude) || !Number.isFinite(accuracy) || accuracy > MAX_WORKSHOP_FIX_ACCURACY_METRES) {
       throw new Error("Cihaz geçerli bir konum bilgisi döndürmedi.");
     }
 
@@ -1404,7 +1480,7 @@ function getDevicePosition() {
       navigator.geolocation.getCurrentPosition(
         resolve,
         (error) => reject(new Error(error?.code === 1 ? "Konum izni verilmedi. Tarayıcı ayarlarından izin verebilirsin." : "GPS konumu alınamadı. Konum servisini kontrol et.")),
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
       );
     } catch (error) {
       reject(error);
@@ -1453,8 +1529,9 @@ async function toggleQRSession() {
     if (currentUser()?.id !== user.id) return false;
     const existing = activeSessionFor(user.id);
     if (existing) {
-      const closedSessions = closeActiveSessionsNow(user, Date.now());
-      if (!closedSessions.length) throw new Error("Açık oturum kapatılamadı.");
+      const transition = await transitionMemberSessionAtomically(user, "close", Date.now());
+      const closedSessions = transition.changed && transition.session ? [transition.session] : [];
+      if (!closedSessions.length) { toast("Bu oturum başka bir cihazda zaten kapatıldı. Durum eşitlendi."); return false; }
       state.qrResultMessage = "Çıkış yapıldı, süre kaydedildi.";
       state.qrActionCompleted = true;
       saveLocal();
@@ -1467,7 +1544,9 @@ async function toggleQRSession() {
     if (!allowed) return false;
 
     const startedAt = Date.now();
-    const session = startMemberSession(user, startedAt);
+    const transition = await transitionMemberSessionAtomically(user, "start", startedAt);
+    if (!transition.changed || !transition.session) { toast("Bu hesap için başka cihazda açık bir oturum var."); return false; }
+    const session = transition.session;
     state.activeSessionId = session.id;
     state.qrResultMessage = "Giriş yapıldı, süre başladı.";
     state.qrActionCompleted = true;
@@ -1607,7 +1686,14 @@ async function syncClosedSessions(closedSessions, reason) {
 async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının dışında olduğun doğrulandı; oturum süren kaydedildi.") {
   const user = currentUser();
   if (!user || state.checkBusy) return false;
-  const closedSessions = closeActiveSessionsNow(user);
+  let closedSessions = [];
+  try {
+    const transition = await transitionMemberSessionAtomically(user, "close", Date.now());
+    if (transition.changed && transition.session) closedSessions = [transition.session];
+  } catch (error) {
+    console.warn("Oturum atomik kapatılamadı; yerel yedek akış kullanılıyor.", error);
+    closedSessions = closeActiveSessionsNow(user);
+  }
   if (!closedSessions.length) return false;
   saveLocal();
   render();
@@ -1621,30 +1707,38 @@ async function closeSessionAfterLeavingWorkshop(reason = "Atölye sınırının 
 }
 
 async function checkActiveWorkshopLocation() {
-  if (!KONUM_KONTROLU_AKTIF || !state.locationReady || state.locationCheckBusy || !currentUser()) return;
-  const session = activeSession();
-  if (!session) return;
-
+  if (!KONUM_KONTROLU_AKTIF || !state.locationReady || state.locationCheckBusy || !currentUser() || !activeSession()) return;
   state.locationCheckBusy = true;
   try {
-    const latitude = Number(state.location?.latitude);
-    const longitude = Number(state.location?.longitude);
-    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
-
+    if (!isValidWorkshopLocation(state.location)) {
+      state.location = configuredDefaultWorkshopLocation();
+      if (state.location) saveLocal();
+      if (!state.location) return;
+    }
     const position = await getDevicePosition();
+    const accuracy = Number(position?.coords?.accuracy);
     const distance = workshopDistance(position);
     state.lastLocationCheckAt = Date.now();
-
-    if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
+    if (!Number.isFinite(accuracy) || accuracy > MAX_WORKSHOP_FIX_ACCURACY_METRES || !Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
       state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-      if (state.outsideLocationSamples >= 4) {
-        await closeSessionAfterLeavingWorkshop("Atölye sınırının dışında olduğun doğrulandı; oturum kapatıldı ve süre kaydedildi.");
+      if (state.outsideLocationSamples === 2) toast("Konum doğrulaması tutarsız. GPS'i açık tut ve bir sonraki kontrolü bekle.", true);
+      if (state.outsideLocationSamples >= 3) {
+        const leave = confirm("Üç ardışık konum kontrolü atölye içinde olduğunuzu doğrulayamadı. Oturumu kapatıp süreyi kaydetmek ister misiniz?");
+        if (leave) await closeSessionAfterLeavingWorkshop("Konum doğrulanamadığı için oturum kapatıldı ve süre kaydedildi.");
+        else state.outsideLocationSamples = 0;
       }
       return;
     }
 
     state.outsideLocationSamples = 0;
   } catch (error) {
+    state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
+    if (state.outsideLocationSamples === 2) toast("GPS okunamıyor. Konum servislerini açıp atölye içinde kal.", true);
+    if (state.outsideLocationSamples >= 3) {
+      const leave = confirm("Üç ardışık GPS okuması alınamadı. Oturumu kapatıp süreyi kaydetmek ister misiniz?");
+      if (leave) await closeSessionAfterLeavingWorkshop("GPS doğrulanamadığı için oturum kapatıldı ve süre kaydedildi.");
+      else state.outsideLocationSamples = 0;
+    }
     if (Date.now() - state.lastLocationErrorAt > 60000) {
       state.lastLocationErrorAt = Date.now();
       console.warn("Arka plan konum kontrolü geçici olarak alınamadı:", error?.message || error);
@@ -1654,8 +1748,16 @@ async function checkActiveWorkshopLocation() {
   }
 }
 
-function signOut() {
-  const closedSessions = closeActiveSessionsNow(currentUser());
+async function signOut() {
+  const user = currentUser();
+  let closedSessions = [];
+  try {
+    const transition = user ? await transitionMemberSessionAtomically(user, "close", Date.now()) : null;
+    if (transition?.changed && transition.session) closedSessions = [transition.session];
+  } catch (error) {
+    console.warn("Çıkış sırasında atomik oturum kapatılamadı; yerel yedek akış kullanılıyor.", error);
+    closedSessions = closeActiveSessionsNow(user);
+  }
   state.currentUserId = null;
   state.activeSessionId = null;
   state.qrResultMessage = "";
@@ -2017,11 +2119,12 @@ function render() {
   const todays = session ? sessionClockMs(session, now) : 0;
   $("todayTime").textContent = prettyDuration(todays);
   $("todayDate").textContent = new Intl.DateTimeFormat("tr-TR", { weekday: "long", day: "numeric", month: "long" }).format(new Date());
-  $("locationText").textContent = state.location ? `±${Number(state.location.accuracy || 0)} m · Konum kayıtlı` : "Önce atölye GPS konumunu ayarla";
+  $("locationText").textContent = state.location ? `${state.location.source === "default" ? "Sabit varsayılan" : "Kayıtlı konum"} · ±${Number(state.location.accuracy || 0)} m` : "Önce atölye GPS konumunu ayarla";
   $("locationState").textContent = state.location ? `${MAX_MESAFE_METRE} M` : "GEREKLİ";
-  $("setLocationButton").hidden = !canManageWorkshopLocation(user);
-  $("setLocationButton").disabled = !canManageWorkshopLocation(user);
+  $("setLocationButton").hidden = !canUpdateWorkshopLocation(user);
+  $("setLocationButton").disabled = !canUpdateWorkshopLocation(user);
   $("setLocationButton").textContent = state.location ? "Atölye Konumunu Güncelle" : "Şu Anki Konumumu Atölye Olarak Ayarla";
+  $("resetLocationButton").hidden = !canManageWorkshopLocation(user) || !configuredDefaultWorkshopLocation();
   $("accountSignOut").hidden = !user;
 
   const allowRanking = canViewRanking(user);
@@ -2101,6 +2204,34 @@ function captureWorkshopQrRequest() {
 
 function boot() {
   readLocal();
+  window.addEventListener("storage", (event) => {
+    if (event.key !== STORAGE_KEY || !event.newValue) return;
+    try {
+      const shared = JSON.parse(event.newValue);
+      const nextUserId = shared.rememberMe === false ? null : (shared.currentUserId || null);
+      if (nextUserId !== state.currentUserId) {
+        state.currentUserId = nextUserId;
+        state.deviceOwnerId = shared.deviceOwnerId || nextUserId;
+        state.activeSessionId = null;
+        state.outsideLocationSamples = 0;
+      }
+      if (Array.isArray(shared.sessions)) {
+        const byId = new Map(state.sessions.map((session) => [session.id, session]));
+        for (const incoming of shared.sessions) {
+          if (!incoming?.id) continue;
+          const existing = byId.get(incoming.id);
+          byId.set(incoming.id, existing ? reconcileSession(existing, prepareRemoteSession(incoming)).session : incoming);
+        }
+        state.sessions = deduplicateSessions([...byId.values()]);
+      }
+      if (isValidWorkshopLocation(shared.location)) state.location = shared.location;
+      state.locationReady = true;
+      render();
+      if (currentUser()) void afterAuthenticatedSessionStart(currentUser());
+    } catch (error) {
+      console.warn("Diğer sekmeden gelen oturum bilgisi okunamadı.", error);
+    }
+  });
   state.qrEntryPending = captureWorkshopQrRequest();
   state.locationReady = Boolean(state.location);
   setTheme(localStorage.getItem("hicazTheme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"));
@@ -2136,6 +2267,7 @@ function boot() {
     action.finally(() => { if (button.isConnected) button.disabled = false; });
   });
   $("setLocationButton").addEventListener("click", setWorkshopLocation);
+  $("resetLocationButton").addEventListener("click", resetWorkshopLocation);
   $("pinRecoveryButton").addEventListener("click", () => { $("pinRecoveryBox").hidden = false; $("resetName").focus(); });
   $("resetPinSubmit").addEventListener("click", resetPin);
   $("fullName").addEventListener("input", (event) => { if (state.authMode === "login") event.currentTarget.value = event.currentTarget.value.slice(0, 60); });

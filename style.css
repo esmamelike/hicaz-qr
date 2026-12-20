@@ -73,3 +73,5 @@ button{min-height:44px}.check-button,.submit-button{min-height:60px;height:auto;
   .manager-action { flex: 1 1 145px; min-height: 48px; }
   .manager-inactive-label { padding: 8px 2px; }
 }
+
+.reset-location-button{background:#18231b;color:#b7d6bb;border-color:#39ff1438}.light .reset-location-button{background:#f2faf2;color:#23652a;border-color:#8abe8c}
