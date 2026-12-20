@@ -702,7 +702,6 @@ async function connectFirebase() {
     state.sessionsSnapshotReady = true;
     state.locationReady = true;
     setSync("offline", "Yerel önizleme");
-    void tryAutoStartSessionOnVisit();
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
     return;
   }
@@ -770,8 +769,7 @@ async function connectFirebase() {
         } else {
           state.locationReady = true;
         }
-        void tryAutoStartSessionOnVisit();
-        void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
+        if (state.qrEntryPending) void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
       } catch (failure) {
         console.error("Workshop location listener failed:", failure);
         state.locationReady = true;
@@ -790,7 +788,6 @@ async function connectFirebase() {
     state.sessionsSnapshotReady = true;
     state.locationReady = true;
     setSync("offline", "Cihazda kayıtlı");
-    void tryAutoStartSessionOnVisit();
     if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
   }
 }
@@ -974,7 +971,6 @@ function afterRemoteSnapshot() {
   } catch (error) {
     console.error("Ekran yenilenemedi:", error);
   }
-  void tryAutoStartSessionOnVisit();
   void processPendingWorkshopQr().catch((failure) => console.error("QR session start failed:", failure));
 }
 
@@ -995,7 +991,6 @@ function saveLocation(location, notify = true) {
   state.locationReady = true;
   saveLocal();
   render();
-  void tryAutoStartSessionOnVisit();
   if (state.qrEntryPending) void processPendingWorkshopQr().catch((error) => console.error("QR session start failed:", error));
   if (!state.firebaseReady) {
     if (notify) toast("Atölye konumu bu cihazda kaydedildi.");
@@ -1119,7 +1114,7 @@ async function afterAuthenticatedSessionStart(user) {
     return;
   }
   try {
-    await closeLeftoverSessionOnLogin(user);
+    // await closeLeftoverSessionOnLogin(user);
     if (state.currentUserId !== user.id) return;
     if (activeSessionFor(user.id)) {
       render();
@@ -2163,7 +2158,6 @@ function boot() {
     try {
       if (document.visibilityState === "visible") {
         safeLocationCheck();
-        void tryAutoStartSessionOnVisit({ force: true });
         void sendHeartbeat().catch(() => {});
       }
     } catch (error) {
@@ -2173,7 +2167,6 @@ function boot() {
   window.addEventListener("focus", () => {
     try {
       safeLocationCheck();
-      void tryAutoStartSessionOnVisit({ force: true });
     } catch (error) {
       console.error("Odak konum kontrolü başlatılamadı:", error);
     }
@@ -2193,7 +2186,6 @@ function boot() {
       void toggleQRSession().catch((error) => console.error("QR oturumu başlatılamadı:", error));
     } else {
       safeLocationCheck();
-      void tryAutoStartSessionOnVisit();
     }
   }
   connectFirebase();
