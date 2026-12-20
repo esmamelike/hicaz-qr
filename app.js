@@ -9,7 +9,7 @@ const firebaseConfig = {
   measurementId: "G-3S0TL3WZSM"
 };
 
-const MAX_MESAFE_METRE = 100;
+const MAX_MESAFE_METRE = 500;
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
 const LOCATION_CHECK_INTERVAL_MS = 30000;
