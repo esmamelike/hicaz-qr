@@ -224,7 +224,7 @@ const durationMs = (session, now = Date.now()) => {
   return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, end - start) : 0;
 };
 const totalMs = (userId, now = Date.now()) => state.sessions
-  .filter((session) => session.userId === userId)
+  .filter((session) => canonicalUserId(session.userId) === canonicalUserId(userId))
   .reduce((sum, session) => sum + durationMs(session, now), 0);
 const localDateKey = (value) => {
   const date = safeDateOrNull(value);
@@ -260,7 +260,7 @@ function sessionFingerprint(session) {
   const summary = isMemberSummary(session);
   const daily = session.dailyTotals && typeof session.dailyTotals === "object" ? session.dailyTotals : {};
   const sortedDaily = JSON.stringify(Object.keys(daily).sort().map((key) => [key, Number(daily[key]) || 0]));
-  return `${session.userId}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? sortedDaily : ""}`;
+  return `${canonicalUserId(session.userId)}|${summary ? "summary" : "visit"}|${start}|${end}|${summary ? Number(session.totalMs) || 0 : ""}|${summary ? sortedDaily : ""}`;
 }
 function deduplicateSessions(sessions) {
   const seen = new Set();
@@ -318,11 +318,11 @@ function readLocal() {
     }
     state.deviceOwnerId = saved.deviceOwnerId || saved.currentUserId || state.users.find((user) => user.deviceId === state.deviceId)?.id || state.users[0]?.id || null;
     const savedActive = saved.activeSession && typeof saved.activeSession === "object" ? saved.activeSession : null;
-    const savedActiveUserId = savedActive?.userId || (saved.isInside ? state.currentUserId || state.deviceOwnerId : null);
+    const savedActiveUserId = savedActive?.userId ? canonicalUserId(savedActive.userId) : (saved.isInside ? canonicalUserId(state.currentUserId || state.deviceOwnerId) : null);
     const savedActiveDate = toValidDate(saved.sessionStartTime ?? savedActive?.sessionStartTime ?? savedActive?.startedAt ?? savedActive?.startTime);
     const savedActiveStart = savedActiveDate ? savedActiveDate.getTime() : NaN;
     if (savedActive && (saved.isInside || savedActive.isInside || savedActive.activeSession) && savedActiveUserId && Number.isFinite(savedActiveStart) &&
-      !state.sessions.some((session) => session.userId === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
+      !state.sessions.some((session) => canonicalUserId(session.userId) === savedActiveUserId && !session.endedAt && Number.isFinite(sessionStartMs(session)))) {
       const revivedId = savedActive.id || memberSessionId(savedActiveUserId);
       const existingIndex = state.sessions.findIndex((session) => session.id === revivedId);
       const existing = existingIndex >= 0 ? state.sessions[existingIndex] : null;
@@ -487,9 +487,6 @@ function sessionLastSeenMs(session) {
   return Math.max(sessionUpdatedAtMs(session), sessionStartOrZero(session));
 }
 
-// Tarih alanlarını (startedAt / endedAt / updatedAt) tek biçime (ms sayısı veya null) getirir.
-// Bozuk alanlar "Invalid time value" hatası üretmesin ve oturum yanlışlıkla yeniden açılmasın diye
-// endedAt dolu ama okunamıyorsa oturum KAPALI sayılır.
 function normalizeSessionTimes(session) {
   if (!session || typeof session !== "object") return session;
   const updatedAt = sessionUpdatedAtMs(session);
@@ -549,9 +546,6 @@ function prepareRemoteSession(raw) {
   return normalizeSessionTimes(session);
 }
 
-// Yerel ve uzak kaydı birleştirir. Karar updatedAt'e (nabız yüzünden değişir) değil, oturumun
-// kendisine göre verilir: daha yeni başlangıç kazanır; aynı başlangıçta kapalı kayıt açık kaydı geçer.
-// Böylece Firestore'da silinen endedAt alanı yerelden geri taşınamaz.
 function reconcileSession(local, remote) {
   if (!local) return { session: remote, push: false };
   normalizeSessionTimes(local);
@@ -588,7 +582,8 @@ function reconcileSession(local, remote) {
     }
     result.dailyTotals = daily;
   }
-  return { session: result, push: sessionFingerprint(result) !== sessionFingerprint(remote) };
+  const shouldPush = preferLocal && state.dirtySessionIds.has(local.id) && sessionFingerprint(result) !== sessionFingerprint(remote);
+  return { session: result, push: shouldPush };
 }
 
 function applyRemoteSession(rawRemote) {
@@ -603,8 +598,6 @@ function applyRemoteSession(rawRemote) {
   return session;
 }
 
-// Oturum başlatmadan / QR ile çıkış yapmadan önce kullanıcının özet kaydını sunucudan okur.
-// Böylece başka cihazda zaten açık olan oturum görülür; eski yerel kopya yeni oturumu ezmez.
 async function refreshOwnSummaryFromServer(user) {
   if (!user?.id || !state.firebaseReady || typeof state.firestore?.getDocFromServer !== "function") return false;
   try {
@@ -659,13 +652,12 @@ function mergeRemoteSessions(remoteSessions, { fromCache = false } = {}) {
     if (remoteIds.has(session.id)) continue;
     if (state.deletedSessionIds.has(session.id) || state.pendingSessionDeletes.has(session.id)) continue;
     if (!state.users.some((user) => user.id === canonicalUserId(session.userId))) continue;
-    // Daha önce sunucuda görülen ama artık olmayan kayıt başka yerden silinmiştir; geri yazılmaz.
     if (!fromCache && state.knownRemoteSessionIds.has(session.id)) {
       state.knownRemoteSessionIds.delete(session.id);
       continue;
     }
     localOnly.push(session);
-    sessionsToSync.set(session.id, session);
+    if (state.dirtySessionIds.has(session.id)) sessionsToSync.set(session.id, session);
   }
 
   state.knownRemoteSessionIds = new Set([...state.knownRemoteSessionIds, ...remoteIds]);
@@ -850,7 +842,6 @@ function saveUser(user) {
   });
 }
 
-// Oturumu Firestore'a yazılacak biçime çevirir. Tarihler önce doğrulanır; geçersiz değer asla Timestamp'e verilmez.
 function buildSessionPayload(session) {
   normalizeSessionTimes(session);
   const { deleteField, Timestamp } = state.firestore;
@@ -866,7 +857,7 @@ function buildSessionPayload(session) {
   const isClosed = Number.isFinite(endMs);
 
   const data = {
-    userId: session.userId,
+    userId: canonicalUserId(session.userId),
     startedAt: toTimestamp(startMs),
     startTime: toTimestamp(startMs),
     updatedAt,
@@ -944,8 +935,6 @@ async function flushDirtySessions() {
   }
 }
 
-// Açık oturumun "canlı" olduğunu göstermek için yalnızca updatedAt alanını günceller.
-// Başka cihaz bu oturumu görüp sahiplenir; kimse canlı oturumu "eski" sanıp kapatmaz.
 async function sendHeartbeat() {
   const user = currentUser();
   if (!user || !state.firebaseReady) return false;
@@ -966,7 +955,6 @@ async function sendHeartbeat() {
   return results.every(Boolean);
 }
 
-// Takma ad (alias) yüzünden sahibi değişen oturumda yalnızca userId güncellenir; yerel (eski olabilen) kopya tümüyle yazılmaz.
 function reassignSessionOwner(session) {
   if (!state.firebaseReady || !session?.id || !session.userId) return Promise.resolve(false);
   const { doc, updateDoc } = state.firestore;
@@ -1107,7 +1095,6 @@ async function startSessionIfFree(user) {
   await refreshOwnSummaryFromServer(user);
   if (state.currentUserId !== user.id) return null;
   if (activeSessionFor(user.id)) {
-    // Oturum başka bir cihazda zaten açık: yeni oturum başlatma, mevcut olanı sahiplen.
     void sendHeartbeat().catch(() => {});
     render();
     return null;
@@ -1532,8 +1519,6 @@ async function closeLeftoverSessionOnLogin(user) {
   await refreshOwnSummaryFromServer(user);
   if (state.currentUserId !== user.id) return [];
   const now = Date.now();
-  // Yalnızca bu hesaba ait ve uzun süredir nabız göndermeyen (terk edilmiş) oturumlar kapatılır.
-  // Başka cihazda canlı olan oturum ve başka hesapların oturumları asla kapatılmaz.
   const leftovers = activeSessionsFor(user.id).filter((session) => now - sessionLastSeenMs(session) > SESSION_STALE_MS);
   if (!leftovers.length) return [];
   const closedSessions = closeSessionsNow(leftovers, now);
@@ -1657,7 +1642,7 @@ async function checkActiveWorkshopLocation() {
 
     if (!Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
       state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-      if (state.outsideLocationSamples >= 2) {
+      if (state.outsideLocationSamples >= 4) {
         await closeSessionAfterLeavingWorkshop("Atölye sınırının dışında olduğun doğrulandı; oturum kapatıldı ve süre kaydedildi.");
       }
       return;
