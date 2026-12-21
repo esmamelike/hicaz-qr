@@ -79,7 +79,6 @@ const state = {
   firebaseConnecting: true,
   locationReady: false,
   locationCheckBusy: false,
-  outsideLocationSamples: 0,
   lastLocationCheckAt: 0,
   lastLocationErrorAt: 0,
   locationMonitorHandle: null,
@@ -1118,7 +1117,6 @@ async function startSessionIfFree(user) {
   if (!transition.changed) { render(); return null; }
   const session = transition.session;
   state.activeSessionId = session.id;
-  state.outsideLocationSamples = 0;
   state.lastLocationCheckAt = startedAt;
   saveLocal();
   render();
@@ -1465,7 +1463,6 @@ async function checkLocation({ silent = false } = {}) {
     }
 
     state.lastLocationCheckAt = Date.now();
-    state.outsideLocationSamples = 0;
     return true;
   } catch (error) {
     if (!silent) toast(`${error?.message || "Konum alınamadı."} Konum doğrulanmadan giriş yapılamaz.`, true);
@@ -1550,7 +1547,6 @@ async function toggleQRSession() {
     state.activeSessionId = session.id;
     state.qrResultMessage = "Giriş yapıldı, süre başladı.";
     state.qrActionCompleted = true;
-    state.outsideLocationSamples = 0;
     state.lastLocationCheckAt = startedAt;
     saveLocal();
     render();
@@ -1668,7 +1664,6 @@ function closeSessionsNow(sessions, endedAt = Date.now()) {
 
   if (sessions.length) {
     state.activeSessionId = null;
-    state.outsideLocationSamples = 0;
   }
   return sessions.filter((session) => Boolean(session.endedAt));
 }
@@ -1717,24 +1712,13 @@ async function checkActiveWorkshopLocation() {
     }
     const position = await getDevicePosition();
     const accuracy = Number(position?.coords?.accuracy);
+    if (!Number.isFinite(accuracy) || accuracy > MAX_WORKSHOP_FIX_ACCURACY_METRES) return;
     const distance = workshopDistance(position);
     state.lastLocationCheckAt = Date.now();
-    if (!Number.isFinite(accuracy) || accuracy > MAX_WORKSHOP_FIX_ACCURACY_METRES || !Number.isFinite(distance) || distance > MAX_MESAFE_METRE) {
-      state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-      if (state.outsideLocationSamples === 2) toast("Konum doğrulaması tutarsız. GPS'i açık tut ve bir sonraki kontrolü bekle.", true);
-      if (state.outsideLocationSamples >= 3) {
-        await closeSessionAfterLeavingWorkshop("Üç ardışık konum kontrolünde atölye sınırı doğrulanamadı; oturum kapatıldı ve süre kaydedildi.");
-      }
-      return;
+    if (Number.isFinite(distance) && distance > MAX_MESAFE_METRE) {
+      await closeSessionAfterLeavingWorkshop("Atölye sınırının 150 m dışına çıkıldığı doğrulandı; oturum kapatıldı ve süre kaydedildi.");
     }
-
-    state.outsideLocationSamples = 0;
   } catch (error) {
-    state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
-    if (state.outsideLocationSamples === 2) toast("GPS okunamıyor. Konum servislerini açıp atölye içinde kal.", true);
-    if (state.outsideLocationSamples >= 3) {
-      await closeSessionAfterLeavingWorkshop("Üç ardışık GPS kontrolünde konum doğrulanamadı; oturum kapatıldı ve süre kaydedildi.");
-    }
     if (Date.now() - state.lastLocationErrorAt > 60000) {
       state.lastLocationErrorAt = Date.now();
       console.warn("Arka plan konum kontrolü geçici olarak alınamadı:", error?.message || error);
@@ -2209,7 +2193,6 @@ function boot() {
         state.currentUserId = nextUserId;
         state.deviceOwnerId = shared.deviceOwnerId || nextUserId;
         state.activeSessionId = null;
-        state.outsideLocationSamples = 0;
       }
       if (Array.isArray(shared.sessions)) {
         const byId = new Map(state.sessions.map((session) => [session.id, session]));
