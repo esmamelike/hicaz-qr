@@ -9,13 +9,13 @@ const firebaseConfig = {
   measurementId: "G-3S0TL3WZSM"
 };
 
-const MAX_MESAFE_METRE = 200;
+const MAX_MESAFE_METRE = 150;
 const MAX_WORKSHOP_FIX_ACCURACY_METRES = 100;
 // Koordinatları atölye konumuna göre doldurun; null değerler varsayılanı devre dışı bırakır.
-const DEFAULT_WORKSHOP_LOCATION = { latitude: 41.2137952, longitude: 32.6534254, accuracy: 25, source: "default" };
+const DEFAULT_WORKSHOP_LOCATION = { latitude: 41.2136371, longitude: 32.6531163, accuracy: 25, source: "default" };
 const KONUM_KONTROLU_AKTIF = true;
 const WORKSHOP_QR_TOKEN = "hicaz-hyperloop";
-const LOCATION_CHECK_INTERVAL_MS = 30000;
+const LOCATION_CHECK_INTERVAL_MS = 100000;
 const HEARTBEAT_INTERVAL_MS = 60000;
 const SESSION_STALE_MS = 5 * 60 * 1000;
 const AUTO_START_MIN_INTERVAL_MS = 20000;
@@ -1723,9 +1723,7 @@ async function checkActiveWorkshopLocation() {
       state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
       if (state.outsideLocationSamples === 2) toast("Konum doğrulaması tutarsız. GPS'i açık tut ve bir sonraki kontrolü bekle.", true);
       if (state.outsideLocationSamples >= 3) {
-        const leave = confirm("Üç ardışık konum kontrolü atölye içinde olduğunuzu doğrulayamadı. Oturumu kapatıp süreyi kaydetmek ister misiniz?");
-        if (leave) await closeSessionAfterLeavingWorkshop("Konum doğrulanamadığı için oturum kapatıldı ve süre kaydedildi.");
-        else state.outsideLocationSamples = 0;
+        await closeSessionAfterLeavingWorkshop("Üç ardışık konum kontrolünde atölye sınırı doğrulanamadı; oturum kapatıldı ve süre kaydedildi.");
       }
       return;
     }
@@ -1735,9 +1733,7 @@ async function checkActiveWorkshopLocation() {
     state.outsideLocationSamples = (state.outsideLocationSamples || 0) + 1;
     if (state.outsideLocationSamples === 2) toast("GPS okunamıyor. Konum servislerini açıp atölye içinde kal.", true);
     if (state.outsideLocationSamples >= 3) {
-      const leave = confirm("Üç ardışık GPS okuması alınamadı. Oturumu kapatıp süreyi kaydetmek ister misiniz?");
-      if (leave) await closeSessionAfterLeavingWorkshop("GPS doğrulanamadığı için oturum kapatıldı ve süre kaydedildi.");
-      else state.outsideLocationSamples = 0;
+      await closeSessionAfterLeavingWorkshop("Üç ardışık GPS kontrolünde konum doğrulanamadı; oturum kapatıldı ve süre kaydedildi.");
     }
     if (Date.now() - state.lastLocationErrorAt > 60000) {
       state.lastLocationErrorAt = Date.now();
